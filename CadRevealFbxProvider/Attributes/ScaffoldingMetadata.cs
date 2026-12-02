@@ -342,6 +342,10 @@ public class ScaffoldingMetadata
             Console.WriteLine($"Adding WorkOrderDismantle to metadata: {WorkOrderDismantle}");
             targetDict.Add(WorkOrderDismantleFieldName, WorkOrderDismantle!);
         }
+        else
+        {
+            Console.WriteLine($"WorkOrderDismantle not defined for scaffolding metadata.");
+        }
 
         targetDict.Add(BuildOpFieldName, BuildOperationNumber!);
         targetDict.Add(DismantleOpFieldName, DismantleOperationNumber!);
