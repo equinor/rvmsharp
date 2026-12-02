@@ -7,6 +7,8 @@ using CadRevealFbxProvider.UserFriendlyLogger;
 public class ScaffoldingMetadata
 {
     public string? WorkOrder { get; set; }
+
+    public string? WorkOrderDismantle { get; set; }
     public string? BuildOperationNumber { get; set; }
     public string? DismantleOperationNumber { get; set; }
     public string? ProjectNumber { get; set; }
@@ -20,6 +22,9 @@ public class ScaffoldingMetadata
     public string? StidDocumentId { get; set; }
 
     private const string WorkOrderFieldName = "Scaffolding_WorkOrder_WorkOrderNumber";
+
+    private const string WorkOrderDismantleFieldName = "Scaffolding_WorkOrderDismantle_WorkOrderNumber";
+
     private const string BuildOpFieldName = "Scaffolding_WorkOrder_BuildOperationNumber";
     private const string DismantleOpFieldName = "Scaffolding_WorkOrder_DismantleOperationNumber";
     private const string TotalVolumeFieldName = "Scaffolding_TotalVolume";
@@ -332,6 +337,8 @@ public class ScaffoldingMetadata
 
         // The if above ensures that the fields are not null
         targetDict.Add(WorkOrderFieldName, WorkOrder!);
+        if (WorkOrderDismantle != null)
+            targetDict.Add(WorkOrderDismantleFieldName, WorkOrderDismantle!);
         targetDict.Add(BuildOpFieldName, BuildOperationNumber!);
         targetDict.Add(DismantleOpFieldName, DismantleOperationNumber!);
         targetDict.Add(TotalVolumeFieldName, TotalVolume!);
