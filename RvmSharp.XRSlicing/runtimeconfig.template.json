@@ -1,0 +1,6 @@
+{
+  "configProperties": {
+    "System.GC.LOHThreshold": 67108864,
+    "System.GC.RetainVM": true
+  }
+}

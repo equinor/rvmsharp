@@ -1,0 +1,552 @@
+namespace RvmSharp.XRSlicing.Proxy;
+
+using Geometry;
+
+public enum ProxyPartKind
+{
+    Box,
+    Cylinder,
+    Hex,
+    Self,
+}
+
+/// <summary>A shared unit shape placed by <see cref="Matrix"/> (unit shape to template local).</summary>
+public sealed record ProxyPart(ProxyPartKind Kind, Affine Matrix)
+{
+    public string KindName =>
+        Kind switch
+        {
+            ProxyPartKind.Box => "box",
+            ProxyPartKind.Cylinder => "cylinder",
+            ProxyPartKind.Hex => "hex",
+            _ => "self",
+        };
+}
+
+/// <summary>L1..L3 primitive stand-ins of a template, its OBB and the measured error per level.</summary>
+public sealed record ProxyLadder(Affine Obb, ProxyPart[][] Levels, double[] Errors, double[] ErrorsMax)
+{
+    public int[] PartCounts => Levels.Select(level => level.Length).ToArray();
+}
+
+/// <summary>
+/// ProxyLOD fit of <c>fit_proxy_ladder</c> in <c>Scripts/Shared/proxy_lod.py</c>: candidate boxes grown
+/// from seed cells, a greedy pick per level within its budget, boxes tightened to the surface and
+/// round ones turned into cylinders, then a two-sided error per level.
+/// </summary>
+public static class ProxyFitter
+{
+    public const int FittedLevels = 3;
+
+    private sealed class Part(ProxyPartKind kind, Vec3 low, Vec3 high, int axis = 2)
+    {
+        public ProxyPartKind Kind { get; } = kind;
+
+        public Vec3 Low { get; } = low;
+
+        public Vec3 High { get; } = high;
+
+        public int Axis { get; } = axis;
+    }
+
+    /// <summary>The exact ladder of the shared unit cube: one unit box at every level.</summary>
+    public static ProxyLadder UnitCubeLadder()
+    {
+        var part = new ProxyPart(ProxyPartKind.Box, Affine.Identity);
+        return new ProxyLadder(
+            Affine.Identity,
+            Enumerable.Range(0, FittedLevels).Select(_ => new[] { part }).ToArray(),
+            new double[FittedLevels],
+            new double[FittedLevels]
+        );
+    }
+
+    /// <summary>The axis-aligned box of the vertices at every level, its half diagonal as the error.</summary>
+    public static ProxyLadder Fallback(IReadOnlyList<Vec3> vertices)
+    {
+        var low = new Vec3(double.MaxValue, double.MaxValue, double.MaxValue);
+        var high = new Vec3(double.MinValue, double.MinValue, double.MinValue);
+        foreach (var v in vertices)
+        {
+            low = Vec3.Min(low, v);
+            high = Vec3.Max(high, v);
+        }
+        var size = high - low;
+        var matrix = new Affine(Mat3.Diagonal(size), (low + high) * 0.5);
+        var error = 0.5 * size.Length;
+        var part = new ProxyPart(ProxyPartKind.Box, matrix);
+        return new ProxyLadder(
+            matrix,
+            Enumerable.Range(0, FittedLevels).Select(_ => new[] { part }).ToArray(),
+            Enumerable.Repeat(error, FittedLevels).ToArray(),
+            Enumerable.Repeat(error, FittedLevels).ToArray()
+        );
+    }
+
+    /// <summary>
+    /// Fits L1..L3 for a template (RVM template-local vertices). <paramref name="selfLevels"/> keeps the
+    /// first levels as the template itself (deformable variants use 1, being cheap shared meshes already).
+    /// </summary>
+    public static ProxyLadder Fit(Vec3[] vertices, int[] triangles, ProxySettings settings, int selfLevels = 0)
+    {
+        if (triangles.Length == 0)
+            throw new ArgumentException("template has no triangles");
+        var shape = new ProxyShape(vertices, triangles, settings);
+        var frame = new Affine(shape.Axes.Transpose(), shape.Centre);
+        var obb = frame * new Affine(Mat3.Diagonal(shape.Half * 2.0), Vec3.Zero);
+        var (fullLow, fullHigh) = shape.GridBounds((0, 0, 0), (shape.Nx, shape.Ny, shape.Nz));
+        var full = MakePart(shape, fullLow, fullHigh, settings);
+
+        var fitted = new List<List<Part>>();
+        Box[]? candidates = null;
+        for (var level = 0; level < settings.Budgets.Length; level++)
+        {
+            if (level < selfLevels)
+            {
+                fitted.Add([]);
+                continue;
+            }
+            candidates ??= Candidates(shape, settings);
+            var chosen = Select(shape, candidates, settings.Budgets[level], settings.Overfill[level], settings.MinGain);
+            fitted.Add(chosen.Select(i =>
+            {
+                var (low, high) = shape.GridBounds(candidates[i].Low, candidates[i].High);
+                return MakePart(shape, low, high, settings);
+            }).ToList());
+        }
+        fitted.Add([full]);
+
+        var measured = new (double P95, double Max)[FittedLevels];
+        for (var level = selfLevels; level < FittedLevels; level++)
+            measured[level] = LevelError(shape, fitted[level], settings);
+        // A level takes the next coarser level's parts when those are fewer and about as accurate.
+        for (var level = FittedLevels - 2; level >= selfLevels; level--)
+        {
+            var coarser = measured[level + 1];
+            var finer = measured[level];
+            if (fitted[level + 1].Count < fitted[level].Count && coarser.P95 <= finer.P95 * 1.05 + 1.0e-6 * shape.Longest)
+            {
+                fitted[level] = fitted[level + 1];
+                measured[level] = coarser;
+            }
+        }
+
+        var levels = new ProxyPart[FittedLevels][];
+        var errors = new double[FittedLevels];
+        var errorsMax = new double[FittedLevels];
+        for (var level = 0; level < FittedLevels; level++)
+        {
+            if (level < selfLevels)
+            {
+                levels[level] = [new ProxyPart(ProxyPartKind.Self, Affine.Identity)];
+                continue;
+            }
+            levels[level] = fitted[level].Select(p => new ProxyPart(p.Kind, PartMatrix(frame, p))).ToArray();
+            errors[level] = measured[level].P95;
+            errorsMax[level] = measured[level].Max;
+        }
+        // A coarser level never claims to be more accurate than a finer one.
+        for (var level = 1; level < FittedLevels; level++)
+        {
+            errors[level] = Math.Max(errors[level], errors[level - 1]);
+            errorsMax[level] = Math.Max(errorsMax[level], errorsMax[level - 1]);
+        }
+        return new ProxyLadder(obb, levels, errors, errorsMax);
+    }
+
+    private readonly record struct Box((int X, int Y, int Z) Low, (int X, int Y, int Z) High);
+
+    private sealed class Prefix
+    {
+        private readonly long[] _table;
+        private readonly int _sy, _sz;
+
+        public Prefix(ProxyShape shape, bool[] include, bool[]? exclude = null, bool invert = false)
+        {
+            int nx = shape.Nx, ny = shape.Ny, nz = shape.Nz;
+            _sy = ny + 1;
+            _sz = nz + 1;
+            _table = new long[(nx + 1) * _sy * _sz];
+            var cell = 0;
+            for (var x = 1; x <= nx; x++)
+            for (var y = 1; y <= ny; y++)
+            for (var z = 1; z <= nz; z++, cell++)
+            {
+                var set = include[cell] != invert && (exclude == null || !exclude[cell]);
+                _table[At(x, y, z)] = (set ? 1 : 0) + _table[At(x - 1, y, z)] + _table[At(x, y - 1, z)] + _table[At(x, y, z - 1)]
+                    - _table[At(x - 1, y - 1, z)] - _table[At(x - 1, y, z - 1)] - _table[At(x, y - 1, z - 1)]
+                    + _table[At(x - 1, y - 1, z - 1)];
+            }
+        }
+
+        private int At(int x, int y, int z) => (x * _sy + y) * _sz + z;
+
+        public long Sum((int X, int Y, int Z) low, (int X, int Y, int Z) high) =>
+            _table[At(high.X, high.Y, high.Z)] - _table[At(low.X, high.Y, high.Z)] - _table[At(high.X, low.Y, high.Z)]
+            - _table[At(high.X, high.Y, low.Z)] + _table[At(low.X, low.Y, high.Z)] + _table[At(low.X, high.Y, low.Z)]
+            + _table[At(high.X, low.Y, low.Z)] - _table[At(low.X, low.Y, low.Z)];
+    }
+
+    private static Box[] Candidates(ProxyShape shape, ProxySettings settings)
+    {
+        var occupied = new List<(int, int, int)>();
+        for (var x = 0; x < shape.Nx; x++)
+        for (var y = 0; y < shape.Ny; y++)
+        for (var z = 0; z < shape.Nz; z++)
+        {
+            if (shape.Occupied[shape.Index(x, y, z)])
+                occupied.Add((x, y, z));
+        }
+        var table = new Prefix(shape, shape.Occupied);
+        var rng = new Rng(ProxyShape.Seed);
+        var permutation = rng.Permutation(occupied.Count);
+        var seeds = permutation.Take(settings.Seeds).Select(i => occupied[i]).ToArray();
+        var boxes = new SortedSet<Box>(Comparer<Box>.Create(CompareBoxes))
+        {
+            new((0, 0, 0), (shape.Nx, shape.Ny, shape.Nz)),
+        };
+        foreach (var fill in settings.Fills)
+        {
+            foreach (var seed in seeds)
+                boxes.Add(Grow(table, shape, seed, fill));
+        }
+        return boxes.ToArray();
+    }
+
+    private static int CompareBoxes(Box a, Box b)
+    {
+        var compared = a.Low.CompareTo(b.Low);
+        return compared != 0 ? compared : a.High.CompareTo(b.High);
+    }
+
+    /// <summary>Grows a box from a seed cell, one layer at a time, while each layer is at least <paramref name="fill"/> occupied.</summary>
+    private static Box Grow(Prefix table, ProxyShape shape, (int X, int Y, int Z) seed, double fill)
+    {
+        int[] low = [seed.X, seed.Y, seed.Z];
+        int[] high = [seed.X + 1, seed.Y + 1, seed.Z + 1];
+        int[] dims = [shape.Nx, shape.Ny, shape.Nz];
+        var iterations = dims.Sum() + 3;
+        for (var iteration = 0; iteration < iterations; iteration++)
+        {
+            var current = table.Sum((low[0], low[1], low[2]), (high[0], high[1], high[2]));
+            long volume = (long)(high[0] - low[0]) * (high[1] - low[1]) * (high[2] - low[2]);
+            long bestGain = 0;
+            var bestDirection = -1;
+            for (var direction = 0; direction < 6; direction++)
+            {
+                var axis = direction / 2;
+                var positive = direction % 2 == 1;
+                int[] newLow = [low[0], low[1], low[2]];
+                int[] newHigh = [high[0], high[1], high[2]];
+                if (positive)
+                    newHigh[axis] = Math.Min(newHigh[axis] + 1, dims[axis]);
+                else
+                    newLow[axis] = Math.Max(newLow[axis] - 1, 0);
+                var added = table.Sum((newLow[0], newLow[1], newLow[2]), (newHigh[0], newHigh[1], newHigh[2])) - current;
+                long addedVolume = (long)(newHigh[0] - newLow[0]) * (newHigh[1] - newLow[1]) * (newHigh[2] - newLow[2]) - volume;
+                if (addedVolume > 0 && added >= fill * addedVolume && added > bestGain)
+                {
+                    bestGain = added;
+                    bestDirection = direction;
+                }
+            }
+            if (bestDirection < 0)
+                break;
+            var growAxis = bestDirection / 2;
+            if (bestDirection % 2 == 1)
+                high[growAxis]++;
+            else
+                low[growAxis]--;
+        }
+        return new Box((low[0], low[1], low[2]), (high[0], high[1], high[2]));
+    }
+
+    /// <summary>Greedy pick: most newly covered occupied cells minus <paramref name="overfill"/> times the empty ones added.</summary>
+    private static List<int> Select(ProxyShape shape, Box[] boxes, int budget, double overfill, double minGain)
+    {
+        var covered = new bool[shape.CellCount];
+        var total = shape.OccupiedCount;
+        var chosen = new List<int>();
+        for (var round = 0; round < budget; round++)
+        {
+            var filled = new Prefix(shape, shape.Occupied, covered);
+            var empty = new Prefix(shape, shape.Occupied, covered, invert: true);
+            var best = 0;
+            var bestGain = double.NegativeInfinity;
+            for (var i = 0; i < boxes.Length; i++)
+            {
+                var gain = filled.Sum(boxes[i].Low, boxes[i].High) - overfill * empty.Sum(boxes[i].Low, boxes[i].High);
+                if (gain > bestGain)
+                {
+                    bestGain = gain;
+                    best = i;
+                }
+            }
+            if (chosen.Count > 0 && bestGain <= minGain * total)
+                break;
+            chosen.Add(best);
+            var box = boxes[best];
+            for (var x = box.Low.X; x < box.High.X; x++)
+            for (var y = box.Low.Y; y < box.High.Y; y++)
+            for (var z = box.Low.Z; z < box.High.Z; z++)
+                covered[shape.Index(x, y, z)] = true;
+        }
+        return chosen;
+    }
+
+    private static Part MakePart(ProxyShape shape, Vec3 low, Vec3 high, ProxySettings settings)
+    {
+        (low, high) = Tighten(shape, low, high);
+        var axis = CylinderAxis(shape, low, high, settings);
+        return axis is { } a ? new Part(ProxyPartKind.Cylinder, low, high, a) : new Part(ProxyPartKind.Box, low, high);
+    }
+
+    /// <summary>Shrinks frame bounds to the surface samples inside them (within half a cell); flat sides stay flat.</summary>
+    private static (Vec3 Low, Vec3 High) Tighten(ProxyShape shape, Vec3 low, Vec3 high)
+    {
+        var margin = shape.Cell * 0.5;
+        var bounds = (
+            Min: new Vec3(double.MaxValue, double.MaxValue, double.MaxValue),
+            Max: new Vec3(double.MinValue, double.MinValue, double.MinValue),
+            Any: false
+        );
+        shape.SurfaceIn(
+            low - margin,
+            high + margin,
+            ref bounds,
+            static (ref (Vec3 Min, Vec3 Max, bool Any) b, Vec3 p) =>
+            {
+                b.Min = Vec3.Min(b.Min, p);
+                b.Max = Vec3.Max(b.Max, p);
+                b.Any = true;
+            }
+        );
+        if (bounds.Any)
+        {
+            low = Vec3.Max(low, bounds.Min);
+            high = Vec3.Min(high, bounds.Max);
+        }
+        return (low, Vec3.Max(high, low));
+    }
+
+    private static int? CylinderAxis(ProxyShape shape, Vec3 low, Vec3 high, ProxySettings settings)
+    {
+        var size = high - low;
+        var centre = (low + high) * 0.5;
+        var margin = 1.0e-6 * shape.Longest;
+        var marginVector = new Vec3(margin, margin, margin);
+        var points = _cylinderPoints ??= new List<Vec3>(1 << 16);
+        points.Clear();
+        shape.SurfaceIn(low - marginVector, high + marginVector, ref points, static (ref List<Vec3> list, Vec3 p) => list.Add(p));
+        if (points.Count < 24)
+            return null;
+        int? best = null;
+        (double Size, double NegP98) bestKey = default;
+        if (_cylinderRadius == null || _cylinderRadius.Length < points.Count)
+            _cylinderRadius = new double[Math.Max(points.Count, 1 << 16)];
+        var radius = _cylinderRadius.AsSpan(0, points.Count);
+        Span<bool> bins = stackalloc bool[16];
+        for (var axis = 0; axis < 3; axis++)
+        {
+            int u = (axis + 1) % 3, v = (axis + 2) % 3;
+            if (size[u] <= 2.0 * margin || size[v] <= 2.0 * margin)
+                continue;
+            bins.Clear();
+            var filled = 0;
+            for (var i = 0; i < points.Count; i++)
+            {
+                var x = (points[i][u] - centre[u]) / (size[u] * 0.5);
+                var y = (points[i][v] - centre[v]) / (size[v] * 0.5);
+                radius[i] = Math.Sqrt(x * x + y * y);
+                if (radius[i] > 0.8 && filled < 16)
+                {
+                    var bin = ((int)Math.Floor((Math.Atan2(y, x) + Math.PI) / (2.0 * Math.PI) * 16) % 16 + 16) % 16;
+                    if (!bins[bin])
+                    {
+                        bins[bin] = true;
+                        filled++;
+                    }
+                }
+            }
+            if (filled < settings.CylinderBins)
+                continue;
+            var p98 = Quantile(radius, 0.98);
+            if (p98 > settings.CylinderRadius)
+                continue;
+            var key = (size[axis], -p98);
+            if (best is null || key.CompareTo(bestKey) > 0)
+            {
+                best = axis;
+                bestKey = key;
+            }
+        }
+        return best;
+    }
+
+    /// <summary>numpy's linear quantile by selection; reorders <paramref name="values"/>.</summary>
+    internal static double Quantile(Span<double> values, double q)
+    {
+        var rank = q * (values.Length - 1);
+        var lower = (int)Math.Floor(rank);
+        var upper = Math.Min(lower + 1, values.Length - 1);
+        var low = SelectNth(values, 0, values.Length - 1, lower);
+        if (upper == lower)
+            return low;
+        // after selection everything right of 'lower' is at least as large: the next order statistic is their minimum
+        var high = double.PositiveInfinity;
+        for (var i = lower + 1; i < values.Length; i++)
+            high = Math.Min(high, values[i]);
+        return low + (high - low) * (rank - lower);
+    }
+
+    [ThreadStatic]
+    private static List<Vec3>? _cylinderPoints;
+
+    [ThreadStatic]
+    private static double[]? _cylinderRadius;
+
+    private static double SelectNth(Span<double> values, int left, int right, int n)
+    {
+        while (left < right)
+        {
+            var middle = left + (right - left) / 2;
+            if (values[middle] < values[left])
+                (values[middle], values[left]) = (values[left], values[middle]);
+            if (values[right] < values[left])
+                (values[right], values[left]) = (values[left], values[right]);
+            if (values[right] < values[middle])
+                (values[right], values[middle]) = (values[middle], values[right]);
+            var pivot = values[middle];
+            int i = left, j = right;
+            while (i <= j)
+            {
+                while (values[i] < pivot)
+                    i++;
+                while (values[j] > pivot)
+                    j--;
+                if (i <= j)
+                {
+                    (values[i], values[j]) = (values[j], values[i]);
+                    i++;
+                    j--;
+                }
+            }
+            if (n <= j)
+                right = j;
+            else if (n >= i)
+                left = i;
+            else
+                return values[n];
+        }
+        return values[n];
+    }
+
+    private static Affine PartMatrix(Affine frame, Part part)
+    {
+        var size = part.High - part.Low;
+        var centre = (part.Low + part.High) * 0.5;
+        int[] order = part.Kind == ProxyPartKind.Cylinder
+            ? [(part.Axis + 1) % 3, (part.Axis + 2) % 3, part.Axis]
+            : [0, 1, 2];
+        var columns = new Vec3[3];
+        for (var unitAxis = 0; unitAxis < 3; unitAxis++)
+            columns[unitAxis] = Vec3.Zero.With(order[unitAxis], size[order[unitAxis]]);
+        return frame * new Affine(Mat3.FromColumns(columns[0], columns[1], columns[2]), centre);
+    }
+
+    private static double SolidDistance(Vec3 p, List<Part> parts)
+    {
+        var best = double.PositiveInfinity;
+        foreach (var part in parts)
+        {
+            double distance;
+            if (part.Kind == ProxyPartKind.Box)
+            {
+                var gap = Vec3.Max(Vec3.Max(part.Low - p, p - part.High), Vec3.Zero);
+                distance = gap.Length;
+            }
+            else
+            {
+                var centre = (part.Low + part.High) * 0.5;
+                var half = (part.High - part.Low) * 0.5;
+                int u = (part.Axis + 1) % 3, v = (part.Axis + 2) % 3, a = part.Axis;
+                var scaled = Math.Sqrt(Square((p[u] - centre[u]) / half[u]) + Square((p[v] - centre[v]) / half[v]));
+                var radial = Math.Max(scaled - 1.0, 0.0) * Math.Min(half[u], half[v]);
+                var axial = Math.Max(Math.Abs(p[a] - centre[a]) - half[a], 0.0);
+                distance = Math.Sqrt(radial * radial + axial * axial);
+            }
+            best = Math.Min(best, distance);
+        }
+        return best;
+    }
+
+    private static double Square(double x) => x * x;
+
+    private static List<Vec3> PartSurface(Part part, int count, Rng rng)
+    {
+        var size = part.High - part.Low;
+        var centre = (part.Low + part.High) * 0.5;
+        var points = new List<Vec3>(count);
+        if (part.Kind == ProxyPartKind.Box)
+        {
+            double[] areas = [size.Y * size.Z, size.Y * size.Z, size.X * size.Z, size.X * size.Z, size.X * size.Y, size.X * size.Y];
+            var total = areas.Sum();
+            for (var k = 0; k < count; k++)
+            {
+                int face;
+                if (total > 0)
+                {
+                    var r = rng.NextDouble() * total;
+                    face = 0;
+                    while (face < 5 && r >= areas[face])
+                        r -= areas[face++];
+                }
+                else
+                {
+                    face = rng.NextInt(6);
+                }
+                var unit = new Vec3(rng.NextDouble() - 0.5, rng.NextDouble() - 0.5, rng.NextDouble() - 0.5);
+                unit = unit.With(face / 2, face % 2 == 1 ? 0.5 : -0.5);
+                points.Add(centre + Vec3.Scale(unit, size));
+            }
+            return points;
+        }
+        int u = (part.Axis + 1) % 3, v = (part.Axis + 2) % 3, a = part.Axis;
+        var halfSize = size * 0.5;
+        var side = Math.PI * (halfSize[u] + halfSize[v]) * size[a];
+        var cap = 2.0 * Math.PI * halfSize[u] * halfSize[v];
+        var sideShare = side / Math.Max(side + cap, 1.0e-30);
+        for (var k = 0; k < count; k++)
+        {
+            var onSide = rng.NextDouble() < sideShare;
+            var theta = rng.NextDouble() * 2.0 * Math.PI;
+            var radius = onSide ? 1.0 : Math.Sqrt(rng.NextDouble());
+            var height = onSide ? rng.NextDouble() - 0.5 : (rng.NextDouble() < 0.5 ? -0.5 : 0.5);
+            var p = Vec3.Zero
+                .With(u, centre[u] + radius * Math.Cos(theta) * halfSize[u])
+                .With(v, centre[v] + radius * Math.Sin(theta) * halfSize[v])
+                .With(a, centre[a] + height * size[a]);
+            points.Add(p);
+        }
+        return points;
+    }
+
+    /// <summary>(95th percentile, max) of the two-sided error: template samples to the parts, part samples to the hull.</summary>
+    private static (double P95, double Max) LevelError(ProxyShape shape, List<Part> parts, ProxySettings settings)
+    {
+        var rng = new Rng(ProxyShape.Seed);
+        var forward = new double[shape.ErrorPoints.Length];
+        for (var i = 0; i < forward.Length; i++)
+            forward[i] = SolidDistance(shape.ErrorPoints[i], parts);
+        var backwardList = new List<double>();
+        foreach (var part in parts)
+        {
+            foreach (var p in PartSurface(part, settings.PartSamples, rng))
+                backwardList.Add(shape.HullDistance(p));
+        }
+        var backward = backwardList.ToArray();
+        var maximum = Math.Max(forward.Max(), backward.Length > 0 ? backward.Max() : 0.0);
+        var p95 = Math.Max(Quantile(forward, 0.95), backward.Length > 0 ? Quantile(backward, 0.95) : 0.0);
+        return (p95, maximum);
+    }
+}
