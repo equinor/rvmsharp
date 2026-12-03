@@ -11,6 +11,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using CadRevealRvmProvider;
 using CadRevealRvmProvider.Converters;
 using CadRevealRvmProvider.Operations;
@@ -1015,14 +1016,14 @@ internal static class NativeInstanceExporter
 
     internal static string CalculateTemplateKey(RvmPrimitiveKind kind, RvmMesh mesh)
     {
+        // Whole arrays as little-endian bytes: the same digest as appending every value in turn.
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         Append(hash, (int)kind);
-        foreach (var vertex in mesh.Vertices)
-            Append(hash, vertex);
-        foreach (var normal in mesh.Normals)
-            Append(hash, normal);
-        foreach (var triangle in mesh.Triangles)
-            Append(hash, triangle);
+        if (!BitConverter.IsLittleEndian)
+            throw new PlatformNotSupportedException("Template keys are computed over little-endian bytes.");
+        hash.AppendData(MemoryMarshal.AsBytes(mesh.Vertices.AsSpan()));
+        hash.AppendData(MemoryMarshal.AsBytes(mesh.Normals.AsSpan()));
+        hash.AppendData(MemoryMarshal.AsBytes(mesh.Triangles.AsSpan()));
         return Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant();
     }
 

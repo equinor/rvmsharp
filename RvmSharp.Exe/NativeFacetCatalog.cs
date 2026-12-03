@@ -150,10 +150,13 @@ internal static class NativeFacetCatalog
 
         var meshes = new RvmMesh[classes.Count];
         var outcomes = new PrimitiveOutcome[classes.Count];
+        // Tessellation and fitting are CPU-bound with little memory per template, so they use every
+        // logical core; reading stays at half, as its memory grows with the sources in flight.
+        var cpuParallelism = Math.Max(1, Environment.ProcessorCount);
         Parallel.For(
             0,
             classes.Count,
-            new ParallelOptions { MaxDegreeOfParallelism = parallelism },
+            new ParallelOptions { MaxDegreeOfParallelism = cpuParallelism },
             template =>
             {
                 var representative = classes[template].Representative;
@@ -178,9 +181,14 @@ internal static class NativeFacetCatalog
             );
 
         Directory.CreateDirectory(directory);
-        var keys = WriteTemplates(directory, meshes);
-        for (var index = 0; index < sources.Length; index++)
-            WriteSlice(Path.Combine(directory, sources[index].SourceId + ".rvm-facets.bin"), slices[index]);
+        var keys = WriteTemplates(directory, meshes, cpuParallelism);
+        Parallel.For(
+            0,
+            sources.Length,
+            new ParallelOptions { MaxDegreeOfParallelism = cpuParallelism },
+            index => WriteSlice(Path.Combine(directory, sources[index].SourceId + ".rvm-facets.bin"), slices[index])
+        );
+        Console.WriteLine($"Catalog: wrote templates and slices ({timer.Elapsed.TotalSeconds:F0}s)");
         foreach (var stale in new[] { PrimitivesFileName, PrimitivesReportFileName, HintsFileName })
             File.Delete(Path.Combine(directory, stale));
         if (primitives != null)
@@ -407,18 +415,23 @@ internal static class NativeFacetCatalog
             ?? throw new InvalidOperationException("Facet group produced no mesh.");
     }
 
-    private static string[] WriteTemplates(string directory, RvmMesh[] meshes)
+    private static string[] WriteTemplates(string directory, RvmMesh[] meshes, int parallelism)
     {
         var keys = new string[meshes.Length];
-        using var data = new BinaryWriter(File.Create(Path.Combine(directory, DataFileName)));
-        using var index = new BinaryWriter(File.Create(Path.Combine(directory, IndexFileName)));
+        Parallel.For(
+            0,
+            meshes.Length,
+            new ParallelOptions { MaxDegreeOfParallelism = parallelism },
+            template => keys[template] = NativeInstanceExporter.CalculateTemplateKey(RvmPrimitiveKind.FacetGroup, meshes[template])
+        );
+        using var data = new BinaryWriter(new FileStream(Path.Combine(directory, DataFileName), FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20));
+        using var index = new BinaryWriter(new FileStream(Path.Combine(directory, IndexFileName), FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20));
         index.Write(IndexMagic);
         index.Write(FormatVersion);
         index.Write(meshes.Length);
         for (var template = 0; template < meshes.Length; template++)
         {
             var mesh = meshes[template];
-            keys[template] = NativeInstanceExporter.CalculateTemplateKey(RvmPrimitiveKind.FacetGroup, mesh);
             index.Write(Convert.FromHexString(keys[template]));
             index.Write(data.BaseStream.Position);
             index.Write(mesh.Vertices.Length);
@@ -442,7 +455,7 @@ internal static class NativeFacetCatalog
 
     private static void WriteSlice(string path, (int Template, Linear3 Linear, Vector3d Center)[] slice)
     {
-        using var writer = new BinaryWriter(File.Create(path));
+        using var writer = new BinaryWriter(new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 16));
         writer.Write(SliceMagic);
         writer.Write(FormatVersion);
         writer.Write(slice.Length);
