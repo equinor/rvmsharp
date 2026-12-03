@@ -221,7 +221,7 @@ public static class FbxWorkload
                             );
                         }
                     }
-                    if (stidMetadata.WorkOrderNumberDismantle != null)
+                    if (!string.IsNullOrEmpty(stidMetadata.WorkOrderNumberDismantle))
                     {
                         scaffoldingMetadata.WorkOrderDismantle = stidMetadata.WorkOrderNumberDismantle;
                     }
