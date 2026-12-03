@@ -221,6 +221,10 @@ public static class FbxWorkload
                             );
                         }
                     }
+                    if (stidMetadata.WorkOrderNumberDismantle != null)
+                    {
+                        scaffoldingMetadata.WorkOrderDismantle = stidMetadata.WorkOrderNumberDismantle;
+                    }
                     scaffoldingMetadata.StidDocumentId = stidMetadata.DocNo;
                     scaffoldingMetadata.NameSuffix = stidMetadata.DocTitle;
                     scaffoldingMetadata.TryWriteToGenericMetadataDict(metadata);
