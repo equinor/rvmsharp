@@ -188,6 +188,34 @@ public class ScaffoldingMetadataTests
         });
     }
 
+    [TestCase(null)]
+    [TestCase("")]
+    [TestCase("005678")]
+    public void TryWriteToGenericMetadataDict_OnlyWritesDefinedWorkOrderDismantle(string? workOrderDismantle)
+    {
+        var metadata = new ScaffoldingMetadata
+        {
+            WorkOrder = "1234",
+            WorkOrderDismantle = workOrderDismantle,
+            BuildOperationNumber = "0100",
+            DismantleOperationNumber = "0200",
+            TotalWeight = "42",
+        };
+        var targetDict = new Dictionary<string, string>();
+
+        metadata.TryWriteToGenericMetadataDict(targetDict);
+
+        var hasDismantleWorkOrder = targetDict.TryGetValue(
+            "Scaffolding_WorkOrderDismantle_WorkOrderNumber",
+            out var actual
+        );
+        Assert.That(hasDismantleWorkOrder, Is.EqualTo(!string.IsNullOrEmpty(workOrderDismantle)));
+        if (hasDismantleWorkOrder)
+        {
+            Assert.That(actual, Is.EqualTo(workOrderDismantle));
+        }
+    }
+
     [Test]
     public void GivenScaffoldingMetadataWeightAndVolume_WhenValuesHaveUnits_ThenOutputIsStillWithUnits()
     {

@@ -337,7 +337,7 @@ public class ScaffoldingMetadata
 
         // The if above ensures that the fields are not null
         targetDict.Add(WorkOrderFieldName, WorkOrder!);
-        if (WorkOrderDismantle != null)
+        if (!string.IsNullOrEmpty(WorkOrderDismantle))
         {
             Console.WriteLine($"Adding WorkOrderDismantle to metadata: {WorkOrderDismantle}");
             targetDict.Add(WorkOrderDismantleFieldName, WorkOrderDismantle!);
