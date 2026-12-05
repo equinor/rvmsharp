@@ -9,11 +9,14 @@ public static class ProxyMeshes
     public const string Box = "t-proxy-box";
     public const string Cylinder = "t-proxy-cylinder";
     public const string CylinderLow = "t-proxy-cylinder-low";
+
+    /// <summary>24 sides, for cylinders large on screen (tanks). The sectorJob picks the sides by diameter and distance.</summary>
+    public const string CylinderHigh = "t-proxy-cylinder-high";
     public const string Plane = "t-proxy-plane";
     public const string BillboardAxial = "t-proxy-billboard-axial";
     public const string BillboardSphere = "t-proxy-billboard-sphere";
 
-    public static readonly string[] Ids = [Box, Cylinder, CylinderLow, Plane, BillboardAxial, BillboardSphere];
+    public static readonly string[] Ids = [Box, Cylinder, CylinderLow, CylinderHigh, Plane, BillboardAxial, BillboardSphere];
 
     /// <summary>(vertices, normals, triangle vertex indices, triangle normal indices).</summary>
     public static (Vec3[] Vertices, Vec3[] Normals, int[] Triangles, int[] NormalIndex) Mesh(string id)
@@ -39,8 +42,9 @@ public static class ProxyMeshes
             }
             case Cylinder:
             case CylinderLow:
+            case CylinderHigh:
             {
-                var n = id == Cylinder ? 12 : 6;
+                var n = id == Cylinder ? 12 : id == CylinderHigh ? 24 : 6;
                 var vertices = new Vec3[2 * n];
                 var normals = new Vec3[n + 2];
                 for (var k = 0; k < n; k++)

@@ -16,6 +16,9 @@ using Geometry;
 /// <param name="Size">Largest difference in extent along an OBB axis, relative to the template's extent there.</param>
 public readonly record struct LevelQuality(int Triangles, double CostRatio, double Silhouette, double MeanSilhouette, double Missing, double Added, double Size)
 {
+    /// <summary>Worst view: the area the parts cover that the template does not, as the template's largest placement shows it (<see cref="ProxySettings.PlacementScale"/>).</summary>
+    public double AddedArea { get; init; }
+
     public static LevelQuality Self(int templateTriangles) => new(templateTriangles, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0);
 
     /// <summary>
@@ -26,6 +29,15 @@ public readonly record struct LevelQuality(int Triangles, double CostRatio, doub
     {
         if (CostRatio <= 1.0 && Silhouette >= 0.98 && Size <= 0.02)
             return true;
+        // One view is enough to give a stand-in away: a ring drawn as a disc, a dished end as a block. Where what it
+        // adds in its worst view is both a good part of the template and large enough to see from the level's
+        // distance, the average over the views does not save it.
+        if (settings.MaxAdded > 0.0 && Added > settings.MaxAdded)
+        {
+            var distance = settings.LevelDistances[Math.Min(level, settings.LevelDistances.Length - 1)];
+            if (AddedArea > Math.Pow(settings.Allowance * distance, 2.0))
+                return false;
+        }
         var minimum = level < settings.MinSilhouette.Length ? settings.MinSilhouette[level] : 0.0;
         // a stand-in that is hard to tell from the template is worth a smaller saving
         var close = settings.CloseSilhouette > 0.0 && MeanSilhouette >= settings.CloseSilhouette;
@@ -44,6 +56,27 @@ public static class ProxyQuality
     private static readonly (Vec3[] Vertices, int[] Triangles) BoxMesh = Shared(ProxyMeshes.Box);
     private static readonly (Vec3[] Vertices, int[] Triangles) CylinderMesh = Shared(ProxyMeshes.Cylinder);
     private static readonly (Vec3[] Vertices, int[] Triangles) CylinderLowMesh = Shared(ProxyMeshes.CylinderLow);
+    private static readonly (Vec3[] Vertices, int[] Triangles) CylinderHighMesh = Shared(ProxyMeshes.CylinderHigh);
+
+    /// <summary>
+    /// Sides (6, 12 or 24) a cylinder part is drawn with at a fitted level: the fewest whose facets (sagitta
+    /// r (1 - cos(pi / N))) stay within the pixel error at the level's nearest distance.
+    /// </summary>
+    public static int CylinderSides(ProxyPart part, int level, ProxySettings settings)
+    {
+        var radius = 0.5 * Math.Max(settings.ScaledLength(part.Matrix.Linear.Column(0)), settings.ScaledLength(part.Matrix.Linear.Column(1)));
+        var distance = settings.LevelDistances[Math.Min(level, settings.LevelDistances.Length - 1)];
+        var perMetre = settings.PixelsPerRadian / distance;
+        return radius * 0.1340 * perMetre <= settings.SidesPixelError ? 6 : radius * 0.0341 * perMetre <= settings.SidesPixelError ? 12 : 24;
+    }
+
+    private static (Vec3[] Vertices, int[] Triangles) Cylinder(ProxyPart part, int level, ProxySettings settings) =>
+        CylinderSides(part, level, settings) switch
+        {
+            6 => CylinderLowMesh,
+            12 => CylinderMesh,
+            _ => CylinderHighMesh,
+        };
 
     private static (Vec3[], int[]) Shared(string id)
     {
@@ -62,7 +95,7 @@ public static class ProxyQuality
             case ProxyPartKind.Self:
                 return templateTriangles;
             case ProxyPartKind.Cylinder:
-                return (level == ProxyFitter.FittedLevels - 1 ? CylinderLowMesh : CylinderMesh).Triangles.Length / 3;
+                return Cylinder(part, level, settings).Triangles.Length / 3;
             case ProxyPartKind.Box:
             {
                 double[] sides = [part.Matrix.Linear.Column(0).Length, part.Matrix.Linear.Column(1).Length, part.Matrix.Linear.Column(2).Length];
@@ -81,8 +114,9 @@ public static class ProxyQuality
         parts.Sum(part => PartTriangles(part, level, templateTriangles, settings));
 
     /// <summary>The drawn mesh of a level's parts in template-local space (nothing for <c>self</c> parts).</summary>
-    public static (Vec3[] Vertices, int[] Triangles) LevelMesh(ProxyPart[] parts, int level)
+    public static (Vec3[] Vertices, int[] Triangles) LevelMesh(ProxyPart[] parts, int level, ProxySettings? settings = null)
     {
+        settings ??= new ProxySettings();
         var vertices = new List<Vec3>();
         var triangles = new List<int>();
         foreach (var part in parts)
@@ -99,9 +133,7 @@ public static class ProxyQuality
                     triangles.Add(offset + index);
                 continue;
             }
-            var mesh = part.Kind == ProxyPartKind.Cylinder
-                ? (level == ProxyFitter.FittedLevels - 1 ? CylinderLowMesh : CylinderMesh)
-                : BoxMesh;
+            var mesh = part.Kind == ProxyPartKind.Cylinder ? Cylinder(part, level, settings) : BoxMesh;
             foreach (var v in mesh.Vertices)
                 vertices.Add(part.Matrix.Apply(v));
             foreach (var index in mesh.Triangles)
@@ -124,7 +156,7 @@ public static class ProxyQuality
         if (parts.Length > 0 && parts.All(part => part.Kind == ProxyPartKind.Self))
             return LevelQuality.Self(templateTriangles);
         var drawn = LevelTriangles(parts, level, templateTriangles, settings);
-        var (proxyVertices, proxyTriangles) = LevelMesh(parts, level);
+        var (proxyVertices, proxyTriangles) = LevelMesh(parts, level, settings);
         return MeasureMesh(vertices, triangles, obb, proxyVertices, proxyTriangles, drawn, settings, onView);
     }
 
@@ -180,7 +212,7 @@ public static class ProxyQuality
         for (var axis = 0; axis < 3; axis++)
             size = Math.Max(size, Math.Abs(proxyExtent[axis] - templateExtent[axis]) / Math.Max(templateExtent[axis], 0.1 * longest));
 
-        double silhouette = 1.0, missing = 0.0, added = 0.0, sum = 0.0;
+        double silhouette = 1.0, missing = 0.0, added = 0.0, sum = 0.0, addedArea = 0.0;
         var resolution = Math.Max(settings.SilhouetteResolution, 8);
         var tu = new double[vertices.Length];
         var tv = new double[vertices.Length];
@@ -239,9 +271,11 @@ public static class ProxyQuality
                 missing = Math.Max(missing, (template - both) / (double)template);
                 added = Math.Max(added, (either - template) / (double)template);
             }
+            var direction = Vec3.Cross(u, v);
+            addedArea = Math.Max(addedArea, (either - template) / (scale * scale) * settings.AreaScale(direction / Math.Max(direction.Length, 1.0e-30)));
             onView?.Invoke(view, mask, width, height);
         }
-        return new LevelQuality(drawn, cost, silhouette, sum / Views, missing, added, size);
+        return new LevelQuality(drawn, cost, silhouette, sum / Views, missing, added, size) { AddedArea = addedArea };
     }
 
     /// <summary>Orthonormal OBB axes; a flat side takes the direction the others leave.</summary>

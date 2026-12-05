@@ -25,10 +25,38 @@ public static class ProxyStage
         CollapseResult collapse,
         ProxySettings settings,
         int threads,
-        Action<string> log
+        Action<string> log,
+        SourceSet? sources = null
     )
     {
         var timer = Stopwatch.StartNew();
+        // How each template's (or variant's) largest placement stretches its axes: many are unit shapes sized by their placements.
+        var templateScale = new double[dedup.Templates.Count][];
+        var variantScale = new Dictionary<string, double[]>(StringComparer.Ordinal);
+        if (sources != null)
+        {
+            static double[] Stretch(Affine m) => [m.Linear.Column(0).Length, m.Linear.Column(1).Length, m.Linear.Column(2).Length];
+            static bool Larger(double[] a, double[]? b) => b == null || a.Max() > b.Max();
+            for (var row = 0; row < sources.Placements.Count; row++)
+            {
+                var t = dedup.RowTemplate[row];
+                var matrix = sources.Placements.Matrix[row] * dedup.RowTransform[row];
+                if (collapse.Plans.TryGetValue(t, out var plan))
+                {
+                    if (plan.VariantId.Length == 0)
+                        continue;
+                    var stretch = Stretch(matrix * plan.Frame);
+                    if (Larger(stretch, variantScale.GetValueOrDefault(plan.VariantId)))
+                        variantScale[plan.VariantId] = stretch;
+                    continue;
+                }
+                var own = Stretch(matrix);
+                if (Larger(own, templateScale[t]))
+                    templateScale[t] = own;
+            }
+        }
+        ProxySettings Scaled(double[]? scale) =>
+            scale != null && scale.All(value => value > 1.0e-9 && double.IsFinite(value)) ? settings with { PlacementScale = scale } : settings;
         var jobs = new List<(string TemplateId, string VariantId, int Weight, Func<ProxyLadder> Fit)>();
         for (var t = 0; t < dedup.Templates.Count; t++)
         {
@@ -40,13 +68,16 @@ public static class ProxyStage
                 jobs.Add((template.Id, "", 0, ProxyFitter.UnitCubeLadder));
                 continue;
             }
-            jobs.Add((template.Id, "", template.Triangles.Length, () => FitOrFallback(template.Vertices, template.Triangles, settings, 0)));
+            var scaled = Scaled(templateScale[t]);
+            jobs.Add((template.Id, "", template.Triangles.Length, () => FitOrFallback(template.Vertices, template.Triangles, scaled, 0)));
         }
         foreach (var (variantId, fit) in collapse.Variants)
         {
             var vertices = DeformableTemplates.Deform(fit.Kind, fit.Segments, fit.Variant);
             var (_, triangles) = DeformableTemplates.CanonicalMesh(fit.Kind, fit.Segments, fit.Caps);
-            jobs.Add((fit.TemplateId, variantId, triangles.Length, () => FitOrFallback(vertices, triangles, settings, 1)));
+            var scaled = Scaled(variantScale.GetValueOrDefault(variantId));
+            // seen from 15 m on, a variant is judged like any template: a capped round prism becomes the shared cylinder
+            jobs.Add((fit.TemplateId, variantId, triangles.Length, () => FitOrFallback(vertices, triangles, scaled, settings.HasGates ? 0 : 1)));
         }
 
         var ladders = new ProxyLadder[jobs.Count];
@@ -61,16 +92,8 @@ public static class ProxyStage
         for (var i = 0; i < jobs.Count; i++)
             result.Ladders.Add((jobs[i].TemplateId, jobs[i].VariantId, ladders[i]));
         // canonical meshes only stand-ins use are written with the other shared templates
-        var known = dedup.Templates.Select(t => t.Id).ToHashSet(StringComparer.Ordinal);
         var deformParts = ladders.SelectMany(l => l.Levels).SelectMany(level => level).Where(part => part.Variant != null).ToArray();
-        foreach (var fit in deformParts.Select(part => part.Variant!))
-        {
-            if (!known.Add(fit.TemplateId))
-                continue;
-            var (vertices, triangles) = DeformableTemplates.CanonicalMesh(fit.Kind, fit.Segments, fit.Caps);
-            var (low, high) = DeformableTemplates.CanonicalBounds(fit.Kind, fit.Segments);
-            dedup.Templates.Add(new FinalTemplate { Id = fit.TemplateId, Vertices = vertices, Triangles = triangles, HalfExtents = (high - low) * 0.5 });
-        }
+        AddCanonical(dedup, deformParts);
         var levels = Enumerable.Range(0, ProxyFitter.FittedLevels).Select(level =>
         {
             var errors = ladders.Select(l => l.Errors[level]).ToArray();
@@ -83,6 +106,20 @@ public static class ProxyStage
             + (settings.ProfileStandIns ? $"; {profiles:N0} profile prism variant(s)" : "");
         log("  " + result.Report);
         return result;
+    }
+
+    /// <summary>Adds the canonical deformable meshes the parts use to the shared templates, where missing.</summary>
+    public static void AddCanonical(DedupResult dedup, IEnumerable<ProxyPart> parts)
+    {
+        var known = dedup.Templates.Select(t => t.Id).ToHashSet(StringComparer.Ordinal);
+        foreach (var fit in parts.Where(part => part.Variant != null).Select(part => part.Variant!))
+        {
+            if (!known.Add(fit.TemplateId))
+                continue;
+            var (vertices, triangles) = DeformableTemplates.CanonicalMesh(fit.Kind, fit.Segments, fit.Caps);
+            var (low, high) = DeformableTemplates.CanonicalBounds(fit.Kind, fit.Segments);
+            dedup.Templates.Add(new FinalTemplate { Id = fit.TemplateId, Vertices = vertices, Triangles = triangles, HalfExtents = (high - low) * 0.5 });
+        }
     }
 
     private static ProxyLadder FitOrFallback(Vec3[] vertices, int[] triangles, ProxySettings settings, int selfLevels)

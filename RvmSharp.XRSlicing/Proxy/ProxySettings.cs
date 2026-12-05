@@ -65,6 +65,46 @@ public sealed record ProxySettings
     /// <summary>The most a stand-in's extent may differ from the template's along an OBB axis (<see cref="LevelQuality.Size"/>). 0 turns the gate off.</summary>
     public double MaxSizeError { get; init; } = 0.15;
 
+    /// <summary>
+    /// The nearest distance (m) each fitted level is seen from (the sectorJob's <c>minDistances</c>), its
+    /// <c>pixelsPerRadian</c> and half its <c>maxPixelError</c>: a cylinder part is drawn with 6, 12 or 24 sides, the
+    /// fewest whose facets stay within the pixel error there (<see cref="ProxyQuality.CylinderSides"/>), for a
+    /// placement of scale 1. The sectorJob makes the same choice per placement.
+    /// </summary>
+    public double[] LevelDistances { get; init; } = [15.0, 30.0, 60.0];
+
+    public double PixelsPerRadian { get; init; } = 1200.0;
+
+    public double SidesPixelError { get; init; } = 2.0;
+
+    /// <summary>
+    /// The most a stand-in may add to the template's silhouette in its worst view (as a share of the template's area
+    /// there), once the added area is larger than (<see cref="Allowance"/> x the level's distance) squared, for a
+    /// placement of scale 1. Small parts are not held to it: what they add cannot be seen. 0 turns the gate off.
+    /// </summary>
+    public double MaxAdded { get; init; } = 0.25;
+
+    /// <summary>The size, as a share of the distance, below which a difference is not worth acting on.</summary>
+    public double Allowance { get; init; } = 0.025;
+
+    /// <summary>
+    /// How the template's largest placement stretches its three axes (many templates are unit shapes sized by their
+    /// placements, a pipe much more along its length than across): sizes that are judged against a distance
+    /// (<see cref="MaxAdded"/>, the cylinder's sides) are measured as that placement shows them.
+    /// </summary>
+    public double[] PlacementScale { get; init; } = [1.0, 1.0, 1.0];
+
+    /// <summary>What a placement of <see cref="PlacementScale"/> makes of an area seen along a direction (template space, unit length).</summary>
+    public double AreaScale(Geometry.Vec3 direction)
+    {
+        double x = PlacementScale[0], y = PlacementScale[1], z = PlacementScale[2];
+        return x * y * z * Math.Sqrt(Math.Pow(direction.X / x, 2.0) + Math.Pow(direction.Y / y, 2.0) + Math.Pow(direction.Z / z, 2.0));
+    }
+
+    /// <summary>The length a placement of <see cref="PlacementScale"/> gives a template-space vector.</summary>
+    public double ScaledLength(Geometry.Vec3 vector) =>
+        new Geometry.Vec3(vector.X * PlacementScale[0], vector.Y * PlacementScale[1], vector.Z * PlacementScale[2]).Length;
+
     public bool HasGates => MaxCostRatio > 0.0 || MaxSizeError > 0.0 || MinSilhouette.Any(value => value > 0.0);
 
     /// <summary>
@@ -77,7 +117,7 @@ public sealed record ProxySettings
     public double ProfileMinSaving { get; init; } = 0.1;
 
     /// <summary>The fit of <c>proxy_lod.py</c>: every level is the fitted stand-in, whatever it costs.</summary>
-    public ProxySettings WithoutGates() => this with { MaxCostRatio = 0.0, MaxSizeError = 0.0, MinSilhouette = [0.0, 0.0, 0.0] };
+    public ProxySettings WithoutGates() => this with { MaxCostRatio = 0.0, MaxSizeError = 0.0, MinSilhouette = [0.0, 0.0, 0.0], MaxAdded = 0.0 };
 
     public void Validate()
     {

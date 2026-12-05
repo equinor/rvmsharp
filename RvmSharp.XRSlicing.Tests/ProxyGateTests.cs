@@ -45,8 +45,8 @@ public class ProxyGateTests
             var quality = ProxyQuality.Measure(vertices, triangles, ladder.Obb, ladder.Levels[level], level, settings);
             Assert.That(quality.CostRatio, Is.LessThan(0.5), $"L{level + 1} cost");
             Assert.That(quality.MeanSilhouette, Is.GreaterThan(0.9), $"L{level + 1} silhouette");
-            // the 6-sided cylinder of L3 is 13% narrower across its flats
-            Assert.That(quality.Size, Is.LessThan(level == ProxyFitter.FittedLevels - 1 ? 0.15 : 0.05), $"L{level + 1} size");
+            // a pipe this thin is drawn with 6 sides from 15 m on: 13% narrower across its flats
+            Assert.That(quality.Size, Is.LessThan(0.15), $"L{level + 1} size");
         }
     }
 

@@ -1,0 +1,662 @@
+namespace RvmSharp.XRSlicing.Pipeline;
+
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Text;
+using System.Text.RegularExpressions;
+using Deform;
+using Geometry;
+using IO;
+using Proxy;
+
+/// <summary>What to do with placements that belong together (see <see cref="GroupStage"/>).</summary>
+public sealed record GroupSettings
+{
+    /// <summary>Pieces the converter split one primitive into (beams, box sets) get one stand-in for the whole primitive.</summary>
+    public bool Beams { get; init; } = true;
+
+    /// <summary>Folder with the converter's <c>&lt;source&gt;.jsonl</c> metadata: placements are grouped by their <c>Tag</c>. Null: no tag groups.</summary>
+    public string? Metadata { get; init; }
+
+    /// <summary>Drop a stand-in that sticks out of its tag's real silhouette while the others cover its template.</summary>
+    public bool TagFilter { get; init; } = true;
+
+    /// <summary>Also fit one stand-in set per tag group (split in cells of <see cref="TagCellSize"/>) and report what it would save. Nothing is written for it.</summary>
+    public bool EvaluateTagProxies { get; init; }
+
+    public double TagCellSize { get; init; } = 6.0;
+
+    /// <summary>A group stand-in takes a level when it draws this share fewer triangles than its members' stand-ins.</summary>
+    public double MinSaving { get; init; } = 0.1;
+
+    /// <summary>The nearest distance (m) each fitted level is seen from; with <see cref="Allowance"/> the size that matters there.</summary>
+    public double[] LevelDistances { get; init; } = [15.0, 30.0, 60.0];
+
+    /// <summary>The size (as a share of the distance) below which a difference is not worth acting on.</summary>
+    public double Allowance { get; init; } = 0.025;
+
+    /// <summary>A stand-in is out of place when this share of its picture lies outside the tag's templates (and the area is at least the allowance squared)...</summary>
+    public double OvershootShare { get; init; } = 0.1;
+
+    /// <summary>...and it is dropped when the other stand-ins of the tag cover this share of its template.</summary>
+    public double Covered { get; init; } = 0.9;
+
+    public int MaxGroupMembers { get; init; } = 5000;
+
+    public int MaxGroupTriangles { get; init; } = 40_000;
+}
+
+/// <summary>One stand-in set for several placements, in world space. The owner draws it; the other members draw nothing at its levels.</summary>
+public sealed record ProxyGroup(string Id, string Owner, List<string> Members, ProxyPart[]?[] Levels, double[] Errors);
+
+public sealed class GroupResult
+{
+    public List<ProxyGroup> Groups { get; } = [];
+
+    /// <summary>Placements whose own stand-in is left out at some levels (bit 0 = L1).</summary>
+    public List<(string InstanceId, int DropMask)> Drops { get; } = [];
+
+    public Dictionary<string, object?> Report { get; } = [];
+}
+
+/// <summary>
+/// Stand-ins are fitted per template, which goes wrong where placements only make sense together:
+/// a beam the converter split into flanges and web is three boxes where one would do, and equipment
+/// whose inner parts have loose stand-ins disappears behind them. This stage looks at placements in
+/// world space: it fits one stand-in for each split primitive, and within a tag it drops stand-ins that
+/// stick out of the tag's real silhouette.
+/// </summary>
+public static partial class GroupStage
+{
+    private sealed record Member(int Row, string InstanceId, FinalTemplate Template, string Variant, Affine World, ProxyLadder? Ladder);
+
+    private sealed class Context
+    {
+        public required SourceSet Sources { get; init; }
+        public required DedupResult Dedup { get; init; }
+        public required CollapseResult Collapse { get; init; }
+        public required Dictionary<(string, string), ProxyLadder> Ladders { get; init; }
+        public required ProxySettings Proxy { get; init; }
+        public required GroupSettings Settings { get; init; }
+
+        public Member Resolve(int row, string instanceId)
+        {
+            var placements = Sources.Placements;
+            var t = Dedup.RowTemplate[row];
+            var matrix = placements.Matrix[row] * Dedup.RowTransform[row];
+            var output = Dedup.Templates[t];
+            var variant = "";
+            if (Collapse.Plans.TryGetValue(t, out var plan))
+            {
+                matrix *= plan.Frame;
+                output = Dedup.Templates[plan.OutputTemplate];
+                variant = plan.VariantId;
+            }
+            if (output.IsUnitCube)
+                matrix = Decomposition.ProperBox(matrix);
+            Ladders.TryGetValue((output.Id, variant), out var ladder);
+            return new Member(row, instanceId, output, variant, matrix, ladder);
+        }
+
+        /// <summary>The member's own mesh, template-local.</summary>
+        public (Vec3[] Vertices, int[] Triangles) Mesh(Member member)
+        {
+            if (member.Variant.Length == 0 || !Collapse.Variants.TryGetValue(member.Variant, out var fit))
+                return (member.Template.Vertices, member.Template.Triangles);
+            return (DeformableTemplates.Deform(fit.Kind, fit.Segments, fit.Variant), DeformableTemplates.CanonicalMesh(fit.Kind, fit.Segments, fit.Caps).Triangles);
+        }
+
+        /// <summary>What the member draws at a fitted level, template-local, and its triangles.</summary>
+        public (Vec3[] Vertices, int[] Triangles, int Drawn) StandIn(Member member, int level)
+        {
+            var mesh = Mesh(member);
+            if (member.Ladder == null || member.Ladder.Levels[level].All(part => part.Kind == ProxyPartKind.Self))
+                return (mesh.Vertices, mesh.Triangles, mesh.Triangles.Length / 3);
+            var parts = member.Ladder.Levels[level];
+            var (vertices, triangles) = ProxyQuality.LevelMesh(parts, level, Proxy);
+            return (vertices, triangles, ProxyQuality.LevelTriangles(parts, level, mesh.Triangles.Length / 3, Proxy));
+        }
+    }
+
+    [GeneratedRegex("\"NativePrimitiveSourceInstanceId\":\"([^\"]+)\"")]
+    private static partial Regex SourceInstance();
+
+    public static GroupResult Run(
+        SourceSet sources,
+        DedupResult dedup,
+        CollapseResult collapse,
+        ProxyResult proxy,
+        ProxySettings proxySettings,
+        GroupSettings settings,
+        int threads,
+        Action<string> log
+    )
+    {
+        var timer = Stopwatch.StartNew();
+        var result = new GroupResult();
+        var context = new Context
+        {
+            Sources = sources,
+            Dedup = dedup,
+            Collapse = collapse,
+            Ladders = proxy.Ladders.ToDictionary(l => (l.TemplateId, l.VariantId), l => l.Ladder),
+            Proxy = proxySettings,
+            Settings = settings,
+        };
+        var placements = sources.Placements;
+        var tags = settings.Metadata != null && (settings.TagFilter || settings.EvaluateTagProxies) ? TagIndex.Read(settings.Metadata, sources, threads, log) : null;
+
+        // 1. keys per row: the primitive it was split from, and its tag
+        var beamKeys = new Dictionary<(int File, string Source), List<(int Row, string Id)>>();
+        var tagKeys = new Dictionary<(int File, int Tag), List<(int Row, string Id)>>();
+        Span<Range> scratch = stackalloc Range[CompactCsv.Columns.Length + 1];
+        for (var row = 0; row < placements.Count; row++)
+        {
+            var line = placements.Line(row);
+            CompactCsv.Split(line, scratch);
+            var attributes = line[scratch[CompactCsv.ProcessingAttributes]];
+            var needsId = false;
+            string? source = null;
+            if (settings.Beams && attributes.Length > 4)
+            {
+                var match = SourceInstance().Match(CompactCsv.Text(attributes));
+                if (match.Success)
+                {
+                    source = match.Groups[1].Value;
+                    needsId = true;
+                }
+            }
+            var tag = -1;
+            if (tags != null && source == null)
+            {
+                tag = tags.Find(placements.File[row], line[scratch[CompactCsv.SourceObjectId]]);
+                needsId |= tag >= 0;
+            }
+            if (!needsId)
+                continue;
+            var id = CompactCsv.Text(line[scratch[CompactCsv.InstanceId]]);
+            if (source != null)
+                Add(beamKeys, (placements.File[row], source), (row, id));
+            else
+                Add(tagKeys, (placements.File[row], tag), (row, id));
+        }
+
+        // 2. split primitives: one stand-in per primitive
+        var options = new ParallelOptions { MaxDegreeOfParallelism = threads };
+        var beamGroups = beamKeys.Where(g => g.Value.Count >= 2).OrderBy(g => g.Value[0].Id, StringComparer.Ordinal).ToArray();
+        var fitted = new (ProxyGroup? Group, long[] Before, long[] After)[beamGroups.Length];
+        Parallel.For(0, beamGroups.Length, options, i =>
+        {
+            var members = beamGroups[i].Value.Select(m => context.Resolve(m.Row, m.Id)).ToArray();
+            fitted[i] = FitGroup(context, members);
+        });
+        var beamBefore = new long[ProxyFitter.FittedLevels];
+        var beamAfter = new long[ProxyFitter.FittedLevels];
+        var beamActive = new int[ProxyFitter.FittedLevels];
+        foreach (var (group, before, after) in fitted)
+        {
+            for (var level = 0; level < ProxyFitter.FittedLevels; level++)
+            {
+                beamBefore[level] += before[level];
+                beamAfter[level] += after[level];
+                beamActive[level] += group?.Levels[level] != null ? 1 : 0;
+            }
+            if (group != null)
+                result.Groups.Add(group);
+        }
+        if (settings.Beams)
+        {
+            log(
+                $"  split primitives: {beamGroups.Length:N0} of {beamGroups.Sum(g => (long)g.Value.Count):N0} piece(s); one stand-in for "
+                    + string.Join(", ", Enumerable.Range(0, ProxyFitter.FittedLevels).Select(l => $"L{l + 1} {beamActive[l]:N0} ({beamBefore[l]:N0} -> {beamAfter[l]:N0} triangles)"))
+            );
+            result.Report["splitPrimitives"] = new
+            {
+                groups = beamGroups.Length,
+                pieces = beamGroups.Sum(g => (long)g.Value.Count),
+                levels = Enumerable.Range(0, ProxyFitter.FittedLevels).Select(l => new { level = l + 1, groupsUsed = beamActive[l], trianglesBefore = beamBefore[l], trianglesAfter = beamAfter[l] }),
+            };
+        }
+
+        // 3. tags: stand-ins that stick out of the tag's silhouette
+        if (tags != null)
+        {
+            var tagGroups = tagKeys.Where(g => g.Value.Count >= 2).OrderBy(g => g.Value[0].Id, StringComparer.Ordinal).ToArray();
+            log($"  tags: {tagGroups.Length:N0} with several placements ({tagGroups.Sum(g => (long)g.Value.Count):N0} placements), largest {tagGroups.Select(g => g.Value.Count).DefaultIfEmpty().Max():N0}");
+            if (settings.TagFilter)
+            {
+                var drops = new ConcurrentBag<(string Id, int Mask)>();
+                var offenders = new int[ProxyFitter.FittedLevels];
+                var uncovered = new int[ProxyFitter.FittedLevels];
+                var removed = new long[ProxyFitter.FittedLevels];
+                var skipped = 0;
+                var worst = new ConcurrentBag<(double Area, string Tag, string Id, int Level)>();
+                Parallel.For(0, tagGroups.Length, options, i =>
+                {
+                    if (tagGroups[i].Value.Count > settings.MaxGroupMembers)
+                    {
+                        Interlocked.Increment(ref skipped);
+                        return;
+                    }
+                    var members = tagGroups[i].Value.Select(m => context.Resolve(m.Row, m.Id)).ToArray();
+                    var masks = new int[members.Length];
+                    for (var level = 0; level < ProxyFitter.FittedLevels; level++)
+                    {
+                        foreach (var (index, covered, area, triangles) in Offenders(context, members, level))
+                        {
+                            Interlocked.Increment(ref offenders[level]);
+                            worst.Add((area, tags.Name(tagGroups[i].Key.Tag) + (covered ? "" : " (kept)"), members[index].InstanceId, level + 1));
+                            if (!covered)
+                            {
+                                Interlocked.Increment(ref uncovered[level]);
+                                continue;
+                            }
+                            masks[index] |= 1 << level;
+                            Interlocked.Add(ref removed[level], triangles);
+                        }
+                    }
+                    for (var m = 0; m < members.Length; m++)
+                    {
+                        if (masks[m] != 0)
+                            drops.Add((members[m].InstanceId, masks[m]));
+                    }
+                });
+                result.Drops.AddRange(drops.OrderBy(d => d.Id, StringComparer.Ordinal));
+                log(
+                    "  stand-ins out of their tag's silhouette: "
+                        + string.Join(", ", Enumerable.Range(0, ProxyFitter.FittedLevels).Select(l => $"L{l + 1} {offenders[l]:N0} ({offenders[l] - uncovered[l]:N0} dropped, {removed[l]:N0} triangles; {uncovered[l]:N0} kept, nothing else covers them)"))
+                        + (skipped > 0 ? $"; {skipped:N0} tag(s) with more than {settings.MaxGroupMembers:N0} placements not judged" : "")
+                );
+                result.Report["tagFilter"] = new
+                {
+                    tags = tagGroups.Length,
+                    tagsNotJudged = skipped,
+                    levels = Enumerable.Range(0, ProxyFitter.FittedLevels).Select(l => new { level = l + 1, outOfPlace = offenders[l], dropped = offenders[l] - uncovered[l], keptUncovered = uncovered[l], trianglesRemoved = removed[l] }),
+                    largest = worst.OrderByDescending(w => w.Area).Take(40).Select(w => new { tag = w.Tag, instanceId = w.Id, level = w.Level, areaOutside = Math.Round(w.Area, 3) }),
+                };
+            }
+            if (settings.EvaluateTagProxies)
+                result.Report["tagProxies"] = EvaluateTags(context, tagGroups.Select(g => g.Value).ToArray(), options, log);
+        }
+        log($"  groups in {timer.Elapsed.TotalSeconds:F1}s");
+        return result;
+    }
+
+    private static void Add<TKey>(Dictionary<TKey, List<(int, string)>> map, TKey key, (int, string) value)
+        where TKey : notnull
+    {
+        if (!map.TryGetValue(key, out var list))
+            map[key] = list = [];
+        list.Add(value);
+    }
+
+    /// <summary>
+    /// One ladder for the members together. A level is used where the fit passed its gates and draws fewer
+    /// triangles than the members' own stand-ins. Before/After: triangles per level without and with it.
+    /// </summary>
+    private static (ProxyGroup? Group, long[] Before, long[] After) FitGroup(Context context, Member[] members)
+    {
+        var before = new long[ProxyFitter.FittedLevels];
+        for (var level = 0; level < ProxyFitter.FittedLevels; level++)
+            before[level] = members.Sum(m => (long)context.StandIn(m, level).Drawn);
+        var after = (long[])before.Clone();
+        var vertices = new List<Vec3>();
+        var triangles = new List<int>();
+        foreach (var member in members)
+        {
+            var mesh = context.Mesh(member);
+            var offset = vertices.Count;
+            vertices.AddRange(mesh.Vertices.Select(member.World.Apply));
+            triangles.AddRange(mesh.Triangles.Select(index => offset + index));
+        }
+        if (triangles.Count == 0 || triangles.Count / 3 > context.Settings.MaxGroupTriangles)
+            return (null, before, after);
+        // fitted around the group's centre, so world coordinates cost no precision
+        var centre = vertices.Aggregate(Vec3.Zero, (sum, v) => sum + v) / vertices.Count;
+        var local = vertices.Select(v => v - centre).ToArray();
+        ProxyLadder ladder;
+        try
+        {
+            ladder = ProxyFitter.Fit(local, triangles.ToArray(), context.Proxy);
+        }
+        catch (Exception exception) when (exception is ArgumentException or InvalidOperationException or IndexOutOfRangeException)
+        {
+            return (null, before, after);
+        }
+        var levels = new ProxyPart[]?[ProxyFitter.FittedLevels];
+        var used = false;
+        for (var level = 0; level < ProxyFitter.FittedLevels; level++)
+        {
+            var parts = ladder.Levels[level];
+            if (parts.Any(part => part.Kind == ProxyPartKind.Self) || parts.Any(part => !part.Matrix.RowVector12().All(double.IsFinite)))
+                continue;
+            long drawn = ProxyQuality.LevelTriangles(parts, level, triangles.Count / 3, context.Proxy);
+            if (drawn > before[level] * (1.0 - context.Settings.MinSaving))
+                continue;
+            levels[level] = parts.Select(part => part with { Matrix = new Affine(part.Matrix.Linear, part.Matrix.Translation + centre) }).ToArray();
+            after[level] = drawn;
+            used = true;
+        }
+        if (!used)
+            return (null, before, after);
+        var owner = members.MinBy(m => m.InstanceId, StringComparer.Ordinal)!;
+        return (new ProxyGroup(owner.InstanceId, owner.InstanceId, members.Select(m => m.InstanceId).ToList(), levels, ladder.Errors), before, after);
+    }
+
+    private const int WindowPixels = 64;
+
+    /// <summary>
+    /// Members whose stand-in at the level sticks out of the tag's templates: in a window around the stand-in,
+    /// seen along each world axis, the area it covers that no template of the tag covers. Covered: the other
+    /// members' stand-ins (those not out of place themselves) cover its template, so leaving it out opens no hole.
+    /// </summary>
+    private static List<(int Index, bool Covered, double Area, int Triangles)> Offenders(Context context, Member[] members, int level)
+    {
+        var settings = context.Settings;
+        var found = new List<(int, bool, double, int)>();
+        var minimum = Math.Pow(settings.Allowance * settings.LevelDistances[Math.Min(level, settings.LevelDistances.Length - 1)], 2.0);
+        // world meshes of templates and stand-ins, built when first needed
+        var templates = new (Vec3[] V, int[] T, Vec3 Low, Vec3 High)?[members.Length];
+        var standIns = new (Vec3[] V, int[] T, Vec3 Low, Vec3 High, int Drawn, bool Self)?[members.Length];
+        (Vec3[] V, int[] T, Vec3 Low, Vec3 High) Template(int m)
+        {
+            if (templates[m] is { } cached)
+                return cached;
+            var mesh = context.Mesh(members[m]);
+            var world = mesh.Vertices.Select(members[m].World.Apply).ToArray();
+            var (low, high) = Bounds(world);
+            templates[m] = (world, mesh.Triangles, low, high);
+            return templates[m]!.Value;
+        }
+        (Vec3[] V, int[] T, Vec3 Low, Vec3 High, int Drawn, bool Self) StandIn(int m)
+        {
+            if (standIns[m] is { } cached)
+                return cached;
+            var self = members[m].Ladder == null || members[m].Ladder!.Levels[level].All(part => part.Kind == ProxyPartKind.Self);
+            var mesh = context.StandIn(members[m], level);
+            var world = mesh.Vertices.Select(members[m].World.Apply).ToArray();
+            var (low, high) = Bounds(world);
+            standIns[m] = (world, mesh.Triangles, low, high, mesh.Drawn, self);
+            return standIns[m]!.Value;
+        }
+
+        // candidates: stand-ins large enough to matter at the level's distance
+        var candidates = new List<int>();
+        for (var m = 0; m < members.Length; m++)
+        {
+            var standIn = StandIn(m);
+            if (standIn.Self || standIn.T.Length == 0)
+                continue;
+            var size = standIn.High - standIn.Low;
+            double[] sides = [size.X, size.Y, size.Z];
+            Array.Sort(sides);
+            if (sides[1] * sides[2] >= minimum)
+                candidates.Add(m);
+        }
+        if (candidates.Count == 0)
+            return found;
+        var outOfPlace = new bool[members.Length];
+        var areas = new double[members.Length];
+        var mask = new byte[(WindowPixels + 2) * (WindowPixels + 2)];
+        foreach (var pass in new[] { 0, 1 })
+        {
+            foreach (var m in candidates)
+            {
+                if (pass == 1 && !outOfPlace[m])
+                    continue;
+                var standIn = StandIn(m);
+                var template = Template(m);
+                double worstShare = 0.0, worstArea = 0.0, leastCovered = 1.0;
+                for (var axis = 0; axis < 3; axis++)
+                {
+                    int u = (axis + 1) % 3, v = (axis + 2) % 3;
+                    double lowU = standIn.Low[u], lowV = standIn.Low[v];
+                    var extent = Math.Max(standIn.High[u] - lowU, standIn.High[v] - lowV);
+                    if (!(extent > 1.0e-9))
+                        continue;
+                    var scale = WindowPixels / extent;
+                    var width = Math.Clamp((int)Math.Ceiling((standIn.High[u] - lowU) * scale), 1, WindowPixels) + 2;
+                    var height = Math.Clamp((int)Math.Ceiling((standIn.High[v] - lowV) * scale), 1, WindowPixels) + 2;
+                    Array.Clear(mask, 0, width * height);
+                    // bit 1: the stand-in; 2: templates of the tag (pass 0) or this template (pass 1); 4: other stand-ins kept
+                    Draw(mask, 1, width, height, standIn.V, standIn.T, u, v, lowU, lowV, scale);
+                    if (pass == 1)
+                        Draw(mask, 2, width, height, template.V, template.T, u, v, lowU, lowV, scale);
+                    for (var other = 0; other < members.Length; other++)
+                    {
+                        if (pass == 0)
+                        {
+                            var t = Template(other);
+                            if (Overlaps(t.Low, t.High, standIn.Low, standIn.High, u, v))
+                                Draw(mask, 2, width, height, t.V, t.T, u, v, lowU, lowV, scale);
+                        }
+                        else if (other != m && !outOfPlace[other])
+                        {
+                            var s = StandIn(other);
+                            if (Overlaps(s.Low, s.High, template.Low, template.High, u, v))
+                                Draw(mask, 4, width, height, s.V, s.T, u, v, lowU, lowV, scale);
+                        }
+                    }
+                    int own = 0, outside = 0, templatePixels = 0, coveredPixels = 0;
+                    // the border row and column collect what is clamped from outside the window: not counted
+                    for (var y = 1; y < height - 1; y++)
+                    for (var x = 1; x < width - 1; x++)
+                    {
+                        var value = mask[y * width + x];
+                        if ((value & 1) != 0)
+                        {
+                            own++;
+                            if ((value & 2) == 0)
+                                outside++;
+                        }
+                        if (pass == 1 && (value & 2) != 0)
+                        {
+                            templatePixels++;
+                            if ((value & 4) != 0)
+                                coveredPixels++;
+                        }
+                    }
+                    if (pass == 0 && own > 0)
+                    {
+                        worstShare = Math.Max(worstShare, outside / (double)own);
+                        worstArea = Math.Max(worstArea, outside / (scale * scale));
+                    }
+                    if (pass == 1 && templatePixels > 0)
+                        leastCovered = Math.Min(leastCovered, coveredPixels / (double)templatePixels);
+                }
+                if (pass == 0)
+                {
+                    outOfPlace[m] = worstShare >= settings.OvershootShare && worstArea >= minimum;
+                    areas[m] = worstArea;
+                }
+                else
+                {
+                    found.Add((m, leastCovered >= settings.Covered, areas[m], standIn.Drawn));
+                }
+            }
+        }
+        return found;
+    }
+
+    private static (Vec3 Low, Vec3 High) Bounds(Vec3[] vertices)
+    {
+        var low = new Vec3(double.MaxValue, double.MaxValue, double.MaxValue);
+        var high = new Vec3(double.MinValue, double.MinValue, double.MinValue);
+        foreach (var v in vertices)
+        {
+            low = Vec3.Min(low, v);
+            high = Vec3.Max(high, v);
+        }
+        return (low, high);
+    }
+
+    private static bool Overlaps(Vec3 lowA, Vec3 highA, Vec3 lowB, Vec3 highB, int u, int v) =>
+        lowA[u] <= highB[u] && highA[u] >= lowB[u] && lowA[v] <= highB[v] && highA[v] >= lowB[v];
+
+    private static void Draw(byte[] mask, byte bit, int width, int height, Vec3[] vertices, int[] triangles, int u, int v, double lowU, double lowV, double scale)
+    {
+        var us = new double[vertices.Length];
+        var vs = new double[vertices.Length];
+        for (var i = 0; i < vertices.Length; i++)
+        {
+            us[i] = vertices[i][u];
+            vs[i] = vertices[i][v];
+        }
+        ProxyQuality.Raster(mask, bit, width, height, us, vs, triangles, lowU, lowV, scale);
+    }
+
+    /// <summary>What one stand-in set per tag (split in cells) would draw against the members' own stand-ins, by discipline.</summary>
+    private static object EvaluateTags(Context context, List<(int Row, string Id)>[] tagGroups, ParallelOptions options, Action<string> log)
+    {
+        var placements = context.Sources.Placements;
+        var cell = context.Settings.TagCellSize;
+        var cells = new List<(string Discipline, (int Row, string Id)[] Members)>();
+        foreach (var group in tagGroups)
+        {
+            var discipline = placements.FileDisciplines[placements.File[group[0].Row]];
+            foreach (var part in group.GroupBy(m =>
+            {
+                var p = placements.Matrix[m.Row].Translation;
+                return ((int)Math.Floor(p.X / cell), (int)Math.Floor(p.Y / cell), (int)Math.Floor(p.Z / cell));
+            }))
+            {
+                if (part.Count() >= 2)
+                    cells.Add((discipline, part.ToArray()));
+            }
+        }
+        var results = new (long[] Before, long[] After, bool[] Used, int Members)[cells.Count];
+        Parallel.For(0, cells.Count, options, i =>
+        {
+            var members = cells[i].Members.Select(m => context.Resolve(m.Row, m.Id)).ToArray();
+            var (group, before, after) = FitGroup(context, members);
+            results[i] = (before, after, Enumerable.Range(0, ProxyFitter.FittedLevels).Select(l => group?.Levels[l] != null).ToArray(), members.Length);
+        });
+        var rows = new List<object>();
+        log($"  tag stand-ins (evaluation only, cells of {cell:G3} m): {cells.Count:N0} group(s)");
+        foreach (var discipline in cells.Select((c, i) => (c.Discipline, i)).GroupBy(c => c.Discipline).OrderBy(g => g.Key, StringComparer.Ordinal))
+        {
+            var indices = discipline.Select(c => c.i).ToArray();
+            var levels = Enumerable.Range(0, ProxyFitter.FittedLevels).Select(l => new
+            {
+                level = l + 1,
+                groupsUsed = indices.Count(i => results[i].Used[l]),
+                instancesBefore = indices.Where(i => results[i].Used[l]).Sum(i => (long)results[i].Members),
+                trianglesBefore = indices.Sum(i => results[i].Before[l]),
+                trianglesAfter = indices.Sum(i => results[i].After[l]),
+            }).ToArray();
+            log(
+                $"    {discipline.Key,-6} {indices.Length,7:N0} group(s), {indices.Sum(i => (long)results[i].Members),8:N0} placements: "
+                    + string.Join(", ", levels.Select(l => $"L{l.level} {l.groupsUsed:N0} used, {l.trianglesBefore / 1e6:F2}M -> {l.trianglesAfter / 1e6:F2}M triangles"))
+            );
+            rows.Add(new { discipline = discipline.Key, groups = indices.Length, placements = indices.Sum(i => (long)results[i].Members), levels });
+        }
+        return new { cellSize = cell, groups = cells.Count, disciplines = rows };
+    }
+}
+
+/// <summary>Tag of each placed object, from the converter's metadata (<c>&lt;source&gt;.jsonl</c>: nodes with attributes, objects with their node).</summary>
+public sealed class TagIndex
+{
+    private readonly Dictionary<int, Dictionary<long, int>> _objects = [];
+    private readonly List<string> _names = [];
+    private readonly Dictionary<string, int> _ids = new(StringComparer.Ordinal);
+
+    public string Name(int tag) => _names[tag];
+
+    /// <summary>The tag of a source object of a placement file, else -1.</summary>
+    public int Find(int file, ReadOnlySpan<byte> sourceObjectId)
+    {
+        if (!_objects.TryGetValue(file, out var objects))
+            return -1;
+        long id = 0;
+        foreach (var c in sourceObjectId)
+        {
+            if (c is < (byte)'0' or > (byte)'9')
+                return -1;
+            id = id * 10 + (c - '0');
+        }
+        return objects.TryGetValue(id, out var tag) ? tag : -1;
+    }
+
+    public static TagIndex Read(string folder, SourceSet sources, int threads, Action<string> log)
+    {
+        var timer = Stopwatch.StartNew();
+        var index = new TagIndex();
+        var names = sources.Placements.FileNames;
+        var files = new (int File, string Path)[names.Count];
+        for (var file = 0; file < names.Count; file++)
+        {
+            var name = Path.GetFileName(names[file]);
+            var dot = name.IndexOf('.');
+            files[file] = (file, Path.Combine(folder, (dot < 0 ? name : name[..dot]) + ".jsonl"));
+        }
+        var parsed = new (Dictionary<long, string> Objects, bool Found)[files.Length];
+        Parallel.For(0, files.Length, new ParallelOptions { MaxDegreeOfParallelism = threads }, i =>
+        {
+            if (!File.Exists(files[i].Path))
+                return;
+            var nodeTags = new Dictionary<long, string>();
+            var objects = new Dictionary<long, string>();
+            foreach (var line in File.ReadLines(files[i].Path, Encoding.UTF8))
+            {
+                if (line.StartsWith("{\"recordType\":\"node\"", StringComparison.Ordinal))
+                {
+                    var tag = Value(line, "\"Tag\":\"");
+                    if (tag.Length > 0 && Number(line, "\"nodeId\":") is { } node)
+                        nodeTags[node] = tag;
+                }
+                else if (line.StartsWith("{\"recordType\":\"object\"", StringComparison.Ordinal))
+                {
+                    if (Number(line, "\"sourceObjectId\":\"") is { } id && Number(line, "\"nodeId\":") is { } node && nodeTags.TryGetValue(node, out var tag))
+                        objects[id] = tag;
+                }
+            }
+            parsed[i] = (objects, true);
+        });
+        var read = 0;
+        long tagged = 0;
+        for (var i = 0; i < files.Length; i++)
+        {
+            if (!parsed[i].Found)
+                continue;
+            read++;
+            var map = new Dictionary<long, int>(parsed[i].Objects.Count);
+            foreach (var (id, tag) in parsed[i].Objects)
+            {
+                if (!index._ids.TryGetValue(tag, out var tagIndex))
+                {
+                    index._ids[tag] = tagIndex = index._names.Count;
+                    index._names.Add(tag);
+                }
+                map[id] = tagIndex;
+            }
+            tagged += map.Count;
+            index._objects[files[i].File] = map;
+        }
+        log($"  metadata: {read:N0} of {files.Length:N0} source(s), {tagged:N0} tagged object(s), {index._names.Count:N0} tag(s) in {timer.Elapsed.TotalSeconds:F1}s");
+        return index;
+    }
+
+    private static string Value(string line, string key)
+    {
+        var start = line.IndexOf(key, StringComparison.Ordinal);
+        if (start < 0)
+            return "";
+        start += key.Length;
+        var end = line.IndexOf('"', start);
+        return end < 0 ? "" : line[start..end];
+    }
+
+    private static long? Number(string line, string key)
+    {
+        var start = line.IndexOf(key, StringComparison.Ordinal);
+        if (start < 0)
+            return null;
+        start += key.Length;
+        long value = 0;
+        var digits = 0;
+        for (var i = start; i < line.Length && char.IsAsciiDigit(line[i]); i++, digits++)
+            value = value * 10 + (line[i] - '0');
+        return digits > 0 ? value : null;
+    }
+}

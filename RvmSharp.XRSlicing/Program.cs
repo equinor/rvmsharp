@@ -227,6 +227,18 @@ internal sealed class RunOptions
 
     [Option("no-proxy-profiles", Default = false, HelpText = "Do not use profile prisms (variants of t-deform-prism-N: an outline extruded along an axis) as stand-ins; levels are boxes, cylinders or the template itself.")]
     public bool NoProxyProfiles { get; init; }
+
+    [Option("no-proxy-groups", Default = false, HelpText = "Do not look at placements together: no single stand-in for a primitive the converter split (beams), no tag silhouette filter.")]
+    public bool NoProxyGroups { get; init; }
+
+    [Option("metadata", HelpText = "Folder with the converter's <source>.jsonl metadata, for tag groups. Default: 0_Metadata beside the first input folder.")]
+    public string? Metadata { get; init; }
+
+    [Option("no-tag-filter", Default = false, HelpText = "Keep stand-ins that stick out of their tag's silhouette.")]
+    public bool NoTagFilter { get; init; }
+
+    [Option("evaluate-tag-proxies", Default = false, HelpText = "Also fit one stand-in set per tag (in cells) and report what it would save; nothing is written for it.")]
+    public bool EvaluateTagProxies { get; init; }
 }
 
 internal static class Program
@@ -276,6 +288,17 @@ internal static class Program
             .Select(value => double.Parse(value, CultureInfo.InvariantCulture))
             .ToArray();
 
+    /// <summary>The metadata folder given, else <c>0_Metadata</c> beside the first input folder when it exists.</summary>
+    private static string? Metadata(RunOptions options)
+    {
+        if (!string.IsNullOrEmpty(options.Metadata))
+            return options.Metadata;
+        var first = options.Inputs.FirstOrDefault();
+        var parent = first == null ? null : Path.GetDirectoryName(Path.GetFullPath(first).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+        var guess = parent == null ? null : Path.Combine(parent, "0_Metadata");
+        return guess != null && Directory.Exists(guess) ? guess : null;
+    }
+
     private static int Run(RunOptions options)
     {
         var threads = options.Threads > 0 ? options.Threads : Environment.ProcessorCount;
@@ -319,6 +342,14 @@ internal static class Program
                     DimensionFraction = options.CollapseDimensionFraction,
                     Classes = options.CollapseClasses.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToHashSet(),
                     MaxTemplateUses = options.CollapseMaxTemplateUses,
+                },
+            Groups = options.NoProxyGroups
+                ? null
+                : new Pipeline.GroupSettings
+                {
+                    Metadata = Metadata(options),
+                    TagFilter = !options.NoTagFilter,
+                    EvaluateTagProxies = options.EvaluateTagProxies,
                 },
             Proxy = options.NoProxy
                 ? null

@@ -114,7 +114,7 @@ public static class OutputWriter
     }
 
     /// <summary>Canonical deformable meshes and any other template not in a library batch, the variant table and ProxyLOD output.</summary>
-    public static void WriteShared(string output, DedupResult dedup, int[] batchOf, CollapseResult collapse, ProxyResult? proxy)
+    public static void WriteShared(string output, DedupResult dedup, int[] batchOf, CollapseResult collapse, ProxyResult? proxy, GroupResult? groups = null)
     {
         var shared = Enumerable.Range(0, dedup.Templates.Count)
             .Where(t => t >= batchOf.Length || batchOf[t] < 0)
@@ -125,7 +125,7 @@ public static class OutputWriter
         WriteVariants(Path.Combine(output, VariantsCsv), collapse.Variants);
         if (proxy != null)
         {
-            WriteProxyTables(Path.Combine(output, ProxyStem), proxy);
+            WriteProxyTables(Path.Combine(output, ProxyStem), proxy, groups);
             WriteProxyMeshes(Path.Combine(output, ProxyMeshesObj));
         }
     }
@@ -366,7 +366,7 @@ public static class OutputWriter
         }
     }
 
-    private static void WriteProxyTables(string stem, ProxyResult proxy)
+    private static void WriteProxyTables(string stem, ProxyResult proxy, GroupResult? groups)
     {
         string[] rowVector = ["m11", "m12", "m13", "m21", "m22", "m23", "m31", "m32", "m33", "m41", "m42", "m43"];
         using (var writer = new StreamWriter(stem + ".proxy-shapes.csv", false, Utf8) { NewLine = "\n" })
@@ -410,6 +410,38 @@ public static class OutputWriter
         {
             if (p.Variant != null)
                 variants.TryAdd(p.Variant.VariantId, p.Variant);
+        }
+        // group stand-ins (world space) and placements whose own stand-in is left out; see docs/proxy-lod.md
+        using (var writer = new StreamWriter(stem + ".proxy-groups.csv", false, Utf8) { NewLine = "\n" })
+        {
+            writer.Write("groupId,ownerInstanceId,level,part,kind," + string.Join(',', rowVector) + ",partVariant,error\n");
+            foreach (var group in groups?.Groups ?? [])
+            {
+                for (var level = 0; level < group.Levels.Length; level++)
+                {
+                    for (var part = 0; part < (group.Levels[level]?.Length ?? 0); part++)
+                    {
+                        var p = group.Levels[level]![part];
+                        if (p.Variant != null)
+                            variants.TryAdd(p.Variant.VariantId, p.Variant);
+                        writer.Write(
+                            $"{group.Id},{group.Owner},{level + 1},{part},{p.KindName}," + string.Join(',', p.Matrix.RowVector12().Select(CompactCsv.Format))
+                                + $",{p.Variant?.VariantId},{CompactCsv.Format6(group.Errors[level])}\n"
+                        );
+                    }
+                }
+            }
+        }
+        using (var writer = new StreamWriter(stem + ".proxy-members.csv", false, Utf8) { NewLine = "\n" })
+        {
+            writer.Write("instanceId,groupId,dropLevels\n");
+            foreach (var group in groups?.Groups ?? [])
+            {
+                foreach (var member in group.Members)
+                    writer.Write($"{member},{group.Id},0\n");
+            }
+            foreach (var (instanceId, mask) in groups?.Drops ?? [])
+                writer.Write($"{instanceId},,{mask}\n");
         }
         WriteVariants(stem + ".proxy.variants.csv", variants);
     }

@@ -52,6 +52,9 @@ public sealed record RunSettings
     public string FitCleanup { get; init; } = "raw";
 
     public ProxySettings? Proxy { get; init; } = new();
+
+    /// <summary>Stand-ins for placements that belong together (<see cref="GroupStage"/>); null leaves every placement on its own.</summary>
+    public GroupSettings? Groups { get; init; } = new();
 }
 
 /// <summary>Runs load, deduplication, deformable collapse, ProxyLOD and output in one or two processes.</summary>
@@ -117,7 +120,14 @@ public static class Runner
                 Phase("Collapse deformable templates", () => collapse = CollapseStage.Run(sources, dedup, settings.Collapse, fitMesh, settings.Threads, log));
             }
             if (settings.Proxy != null)
-                Phase("Build ProxyLOD ladders", () => proxy = ProxyStage.Run(dedup, collapse, settings.Proxy, settings.Threads, log));
+                Phase("Build ProxyLOD ladders", () => proxy = ProxyStage.Run(dedup, collapse, settings.Proxy, settings.Threads, log, sources));
+            GroupResult? groups = null;
+            if (proxy != null && settings.Groups != null && settings.Proxy!.HasGates)
+            {
+                Phase("Group stand-ins", () => groups = GroupStage.Run(sources, dedup, collapse, proxy, settings.Proxy, settings.Groups, settings.Threads, log));
+                ProxyStage.AddCanonical(dedup, groups!.Groups.SelectMany(g => g.Levels).Where(level => level != null).SelectMany(level => level!));
+                report["groups"] = groups.Report;
+            }
             Phase(
                 "Write",
                 () =>
@@ -129,7 +139,7 @@ public static class Runner
                         OutputWriter.WriteLibraries(settings.Output, settings.Group, dedup, batchOf, t => !collapse.Plans.ContainsKey(t), settings.Threads);
                     }
                     OutputWriter.WritePlacements(settings.Output, settings.Group, sources, dedup, collapse, batchOf, settings.Threads);
-                    OutputWriter.WriteShared(settings.Output, dedup, batchOf, collapse, proxy);
+                    OutputWriter.WriteShared(settings.Output, dedup, batchOf, collapse, proxy, groups);
                     log($"  wrote {batchOf.Max() + 1} placement batch(es) and the shared tables to {settings.Output}");
                 }
             );
