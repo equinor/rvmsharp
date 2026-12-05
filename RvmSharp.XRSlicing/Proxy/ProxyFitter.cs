@@ -36,6 +36,13 @@ public sealed record ProxyPart(ProxyPartKind Kind, Affine Matrix)
 public sealed record ProxyLadder(Affine Obb, ProxyPart[][] Levels, double[] Errors, double[] ErrorsMax)
 {
     public int[] PartCounts => Levels.Select(level => level.Length).ToArray();
+
+    /// <summary>
+    /// For a template that stays itself at L2: the L1 fit before the gates (up to eight boxes and cylinders).
+    /// Never drawn. The HLOD fit works from solids, and without these it would take the box of the
+    /// placement's world bounds, a cube around a frame or a diagonal brace.
+    /// </summary>
+    public ProxyPart[]? Solids { get; init; }
 }
 
 /// <summary>
@@ -160,13 +167,17 @@ public static class ProxyFitter
             errors[level] = Math.Max(errors[level], errors[level - 1]);
             errorsMax[level] = Math.Max(errorsMax[level], errorsMax[level - 1]);
         }
+        ProxyPart[]? solids = null;
         if (settings.HasGates)
         {
+            var ungated = levels[Math.Min(selfLevels, FittedLevels - 1)];
             ApplyGates(vertices, triangles, obb, levels, errors, errorsMax, settings, selfLevels);
             if (settings.ProfileStandIns)
                 ApplyProfiles(vertices, triangles, obb, levels, errors, errorsMax, settings, selfLevels);
+            if (levels[1].All(part => part.Kind == ProxyPartKind.Self) && ungated.All(part => part.Kind is ProxyPartKind.Box or ProxyPartKind.Cylinder))
+                solids = ungated;
         }
-        return new ProxyLadder(obb, levels, errors, errorsMax);
+        return new ProxyLadder(obb, levels, errors, errorsMax) { Solids = solids };
     }
 
     /// <summary>

@@ -402,6 +402,19 @@ public static class OutputWriter
                 }
             }
         }
+        // solids for the HLOD fit of templates that stay themselves at L2 (never drawn); see docs/hlod.md
+        using (var writer = new StreamWriter(stem + ".proxy-solids.csv", false, Utf8) { NewLine = "\n" })
+        {
+            writer.Write("templateId,variantId,part,kind," + string.Join(',', rowVector) + "\n");
+            foreach (var (templateId, variantId, ladder) in proxy.Ladders)
+            {
+                for (var part = 0; part < (ladder.Solids?.Length ?? 0); part++)
+                {
+                    var p = ladder.Solids![part];
+                    writer.Write($"{templateId},{variantId},{part},{p.KindName}," + string.Join(',', p.Matrix.RowVector12().Select(CompactCsv.Format)) + "\n");
+                }
+            }
+        }
         // variants of the deformable parts (profile prisms); the sectorJob adds them to its variant table
         var variants = new SortedDictionary<string, DeformFit>(StringComparer.Ordinal);
         foreach (var (_, _, ladder) in proxy.Ladders)
