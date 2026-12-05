@@ -1,5 +1,6 @@
 namespace RvmSharp.XRSlicing.Proxy;
 
+using Deform;
 using Geometry;
 
 public enum ProxyPartKind
@@ -8,17 +9,25 @@ public enum ProxyPartKind
     Cylinder,
     Hex,
     Self,
+
+    /// <summary>A variant of a deformable canonical mesh (<see cref="ProxyPart.Variant"/>), such as a profile prism.</summary>
+    Deform,
 }
 
 /// <summary>A shared unit shape placed by <see cref="Matrix"/> (unit shape to template local).</summary>
 public sealed record ProxyPart(ProxyPartKind Kind, Affine Matrix)
 {
+    /// <summary>For <see cref="ProxyPartKind.Deform"/>: the canonical mesh and its variant; <see cref="Matrix"/> is its frame.</summary>
+    public DeformFit? Variant { get; init; }
+
+    /// <summary>The kind in the parts table; a deformable part is named by its canonical template.</summary>
     public string KindName =>
         Kind switch
         {
             ProxyPartKind.Box => "box",
             ProxyPartKind.Cylinder => "cylinder",
             ProxyPartKind.Hex => "hex",
+            ProxyPartKind.Deform => Variant!.TemplateId,
             _ => "self",
         };
 }
@@ -151,7 +160,128 @@ public static class ProxyFitter
             errors[level] = Math.Max(errors[level], errors[level - 1]);
             errorsMax[level] = Math.Max(errorsMax[level], errorsMax[level - 1]);
         }
+        if (settings.HasGates)
+        {
+            ApplyGates(vertices, triangles, obb, levels, errors, errorsMax, settings, selfLevels);
+            if (settings.ProfileStandIns)
+                ApplyProfiles(vertices, triangles, obb, levels, errors, errorsMax, settings, selfLevels);
+        }
         return new ProxyLadder(obb, levels, errors, errorsMax);
+    }
+
+    /// <summary>
+    /// One profile prism (an outline extruded along an OBB axis, a variant of <c>t-deform-prism-N</c>) takes a
+    /// level when it passes the level's gates and draws at least <see cref="ProxySettings.ProfileMinSaving"/>
+    /// fewer triangles than what the level has: a few boxes, or the template itself.
+    /// </summary>
+    private static void ApplyProfiles(
+        Vec3[] vertices,
+        int[] triangles,
+        Affine obb,
+        ProxyPart[][] levels,
+        double[] errors,
+        double[] errorsMax,
+        ProxySettings settings,
+        int selfLevels
+    )
+    {
+        var templateTriangles = triangles.Length / 3;
+        int Drawn(int level) => ProxyQuality.LevelTriangles(levels[level], level, templateTriangles, settings);
+        // the smallest prism draws 8 triangles: nothing to gain below that
+        if (Enumerable.Range(selfLevels, FittedLevels - selfLevels).All(level => Drawn(level) * (1.0 - settings.ProfileMinSaving) < 8))
+            return;
+        var candidates = ShapeFits.Candidates(vertices, triangles, variantsOnly: true);
+        if (candidates.Count == 0)
+            return;
+        var quality = new LevelQuality?[candidates.Count];
+        for (var level = selfLevels; level < FittedLevels; level++)
+        {
+            // the shared cylinder is smooth-shaded; a faceted prism of the same outline would look worse
+            if (levels[level].Length == 1 && levels[level][0].Kind == ProxyPartKind.Cylinder)
+                continue;
+            var limit = Drawn(level) * (1.0 - settings.ProfileMinSaving);
+            for (var i = 0; i < candidates.Count && candidates[i].TriangleCount <= limit; i++)
+            {
+                var candidate = candidates[i];
+                quality[i] ??= ProxyQuality.MeasureMesh(vertices, triangles, obb, candidate.Vertices, candidate.Triangles, candidate.TriangleCount, settings);
+                if (!quality[i]!.Value.Passes(level, settings))
+                    continue;
+                var (error, errorMax) = ShapeFits.TwoSidedError(vertices, triangles, candidate);
+                levels[level] = [new ProxyPart(ProxyPartKind.Deform, candidate.Variant!.Frame) { Variant = candidate.Variant }];
+                errors[level] = error;
+                errorsMax[level] = errorMax;
+                break;
+            }
+        }
+        for (var level = Math.Max(selfLevels, 1); level < FittedLevels; level++)
+        {
+            // a coarser level never draws more than the finer one's stand-in
+            if (levels[level - 1].All(part => part.Kind != ProxyPartKind.Self) && Drawn(level) > Drawn(level - 1))
+            {
+                levels[level] = levels[level - 1];
+                errors[level] = errors[level - 1];
+                errorsMax[level] = errorsMax[level - 1];
+            }
+            errors[level] = Math.Max(errors[level], errors[level - 1]);
+            errorsMax[level] = Math.Max(errorsMax[level], errorsMax[level - 1]);
+        }
+    }
+
+    /// <summary>
+    /// A stand-in only replaces the template where it is worth it (<see cref="LevelQuality.Passes"/>). A level
+    /// whose fit fails takes the first coarser fit that passes at this level, and otherwise stays the
+    /// template itself. A level never ends up finer than the one before it.
+    /// </summary>
+    private static void ApplyGates(
+        Vec3[] vertices,
+        int[] triangles,
+        Affine obb,
+        ProxyPart[][] levels,
+        double[] errors,
+        double[] errorsMax,
+        ProxySettings settings,
+        int selfLevels
+    )
+    {
+        var fitted = (ProxyPart[][])levels.Clone();
+        var fittedErrors = (double[])errors.Clone();
+        var fittedErrorsMax = (double[])errorsMax.Clone();
+        ProxyPart[] self = [new ProxyPart(ProxyPartKind.Self, Affine.Identity)];
+        for (var level = selfLevels; level < FittedLevels; level++)
+        {
+            var chosen = -1;
+            for (var candidate = level; candidate < FittedLevels && chosen < 0; candidate++)
+            {
+                if (candidate > level && fitted[candidate].SequenceEqual(fitted[candidate - 1]))
+                    continue;
+                if (ProxyQuality.Measure(vertices, triangles, obb, fitted[candidate], level, settings).Passes(level, settings))
+                    chosen = candidate;
+            }
+            if (chosen >= 0)
+            {
+                levels[level] = fitted[chosen];
+                errors[level] = fittedErrors[chosen];
+                errorsMax[level] = fittedErrorsMax[chosen];
+            }
+            else if (level > 0 && levels[level - 1].All(part => part.Kind != ProxyPartKind.Self))
+            {
+                // the finer level's stand-in passed stricter limits: better than going back to the template
+                levels[level] = levels[level - 1];
+                errors[level] = errors[level - 1];
+                errorsMax[level] = errorsMax[level - 1];
+            }
+            else
+            {
+                levels[level] = self;
+                errors[level] = 0.0;
+                errorsMax[level] = 0.0;
+            }
+        }
+        for (var level = 1; level < FittedLevels; level++)
+        {
+            errors[level] = Math.Max(errors[level], errors[level - 1]);
+            errorsMax[level] = Math.Max(errorsMax[level], errorsMax[level - 1]);
+        }
     }
 
     private readonly record struct Box((int X, int Y, int Z) Low, (int X, int Y, int Z) High);

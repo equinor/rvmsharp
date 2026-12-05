@@ -35,6 +35,50 @@ public sealed record ProxySettings
 
     public int PartSamples { get; init; } = 256;
 
+    /// <summary>The sectorJob's <c>planeFractions</c> for L1..L3: thinner boxes are drawn as planes (4 triangles).</summary>
+    public double[] PlaneFractions { get; init; } = [0.05, 0.1, 0.2];
+
+    /// <summary>Pixels along the longest side of a silhouette view (<see cref="ProxyQuality"/>).</summary>
+    public int SilhouetteResolution { get; init; } = 48;
+
+    /// <summary>
+    /// A level's stand-in must draw at most this share of the template's triangles; otherwise the level
+    /// takes the next coarser level's parts when those pass, or stays the template itself (a <c>self</c>
+    /// part, drawn with the template's own mesh LODs). 0 turns the gate off.
+    /// </summary>
+    public double MaxCostRatio { get; init; } = 0.5;
+
+    /// <summary>
+    /// A stand-in sharing at least <see cref="CloseSilhouette"/> of the silhouette may draw up to this share of
+    /// the template's triangles instead (a pipe drawn as the shared cylinder). Never below <see cref="MaxCostRatio"/>.
+    /// </summary>
+    public double MaxCloseCostRatio { get; init; } = 0.8;
+
+    public double CloseSilhouette { get; init; } = 0.93;
+
+    /// <summary>
+    /// Per level (L1..L3): the least silhouette the stand-in must share with the template, averaged over
+    /// seven views (<see cref="LevelQuality.MeanSilhouette"/>). 0 turns the gate off.
+    /// </summary>
+    public double[] MinSilhouette { get; init; } = [0.8, 0.7, 0.5];
+
+    /// <summary>The most a stand-in's extent may differ from the template's along an OBB axis (<see cref="LevelQuality.Size"/>). 0 turns the gate off.</summary>
+    public double MaxSizeError { get; init; } = 0.15;
+
+    public bool HasGates => MaxCostRatio > 0.0 || MaxSizeError > 0.0 || MinSilhouette.Any(value => value > 0.0);
+
+    /// <summary>
+    /// A level may be drawn as one profile prism (an outline extruded along an OBB axis, a variant of the
+    /// deformable <c>t-deform-prism-N</c>) when that passes the gates and is cheaper. Needs the gates.
+    /// </summary>
+    public bool ProfileStandIns { get; init; } = true;
+
+    /// <summary>The share of a level's triangles a profile prism must save to take the level.</summary>
+    public double ProfileMinSaving { get; init; } = 0.1;
+
+    /// <summary>The fit of <c>proxy_lod.py</c>: every level is the fitted stand-in, whatever it costs.</summary>
+    public ProxySettings WithoutGates() => this with { MaxCostRatio = 0.0, MaxSizeError = 0.0, MinSilhouette = [0.0, 0.0, 0.0] };
+
     public void Validate()
     {
         if (Budgets.Length != ProxyFitter.FittedLevels - 1 || Overfill.Length != ProxyFitter.FittedLevels - 1)
@@ -43,5 +87,9 @@ public sealed record ProxySettings
             throw new ArgumentException("budgets must be at least 1");
         if (Resolution < 1 || MinCells < 1 || Seeds < 1)
             throw new ArgumentException("resolution, min cells and seeds must be positive");
+        if (MinSilhouette.Length != ProxyFitter.FittedLevels || MinSilhouette.Any(value => value < 0.0 || value > 1.0))
+            throw new ArgumentException("min silhouette takes three values in 0..1 (L1, L2, L3)");
+        if (MaxCostRatio < 0.0 || MaxSizeError < 0.0)
+            throw new ArgumentException("max cost ratio and max size error must not be negative");
     }
 }

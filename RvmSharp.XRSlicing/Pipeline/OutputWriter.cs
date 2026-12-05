@@ -397,13 +397,21 @@ public static class OutputWriter
                     for (var part = 0; part < ladder.Levels[level].Length; part++)
                     {
                         var p = ladder.Levels[level][part];
-                        writer.Write($"{templateId},{variantId},{level + 1},{part},{p.KindName}," + string.Join(',', p.Matrix.RowVector12().Select(CompactCsv.Format)) + ",\n");
+                        writer.Write($"{templateId},{variantId},{level + 1},{part},{p.KindName}," + string.Join(',', p.Matrix.RowVector12().Select(CompactCsv.Format)) + $",{p.Variant?.VariantId}\n");
                     }
                 }
             }
         }
-        using (var writer = new StreamWriter(stem + ".proxy.variants.csv", false, Utf8) { NewLine = "\n" })
-            writer.Write("variantId,templateId,kind,segments,caps," + string.Join(',', Enumerable.Range(0, DeformableTemplates.VariantFloats).Select(i => $"v{i}")) + "\n");
+        // variants of the deformable parts (profile prisms); the sectorJob adds them to its variant table
+        var variants = new SortedDictionary<string, DeformFit>(StringComparer.Ordinal);
+        foreach (var (_, _, ladder) in proxy.Ladders)
+        foreach (var level in ladder.Levels)
+        foreach (var p in level)
+        {
+            if (p.Variant != null)
+                variants.TryAdd(p.Variant.VariantId, p.Variant);
+        }
+        WriteVariants(stem + ".proxy.variants.csv", variants);
     }
 
     private static void WriteProxyMeshes(string path)

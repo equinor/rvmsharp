@@ -60,13 +60,27 @@ public static class ProxyStage
         var result = new ProxyResult();
         for (var i = 0; i < jobs.Count; i++)
             result.Ladders.Add((jobs[i].TemplateId, jobs[i].VariantId, ladders[i]));
+        // canonical meshes only stand-ins use are written with the other shared templates
+        var known = dedup.Templates.Select(t => t.Id).ToHashSet(StringComparer.Ordinal);
+        var deformParts = ladders.SelectMany(l => l.Levels).SelectMany(level => level).Where(part => part.Variant != null).ToArray();
+        foreach (var fit in deformParts.Select(part => part.Variant!))
+        {
+            if (!known.Add(fit.TemplateId))
+                continue;
+            var (vertices, triangles) = DeformableTemplates.CanonicalMesh(fit.Kind, fit.Segments, fit.Caps);
+            var (low, high) = DeformableTemplates.CanonicalBounds(fit.Kind, fit.Segments);
+            dedup.Templates.Add(new FinalTemplate { Id = fit.TemplateId, Vertices = vertices, Triangles = triangles, HalfExtents = (high - low) * 0.5 });
+        }
         var levels = Enumerable.Range(0, ProxyFitter.FittedLevels).Select(level =>
         {
             var errors = ladders.Select(l => l.Errors[level]).ToArray();
             var mean = ladders.Average(l => (double)l.PartCounts[level]);
-            return $"L{level + 1} {mean:F2} parts, p95 {(errors.Length > 0 ? ProxyFitter.Quantile(errors, 0.95) : 0):G3} m";
+            var self = ladders.Count(l => l.Levels[level].All(part => part.Kind == ProxyPartKind.Self));
+            return $"L{level + 1} {mean:F2} parts, {self:N0} kept as the template, p95 {(errors.Length > 0 ? ProxyFitter.Quantile(errors, 0.95) : 0):G3} m";
         });
-        result.Report = $"ProxyLOD: {jobs.Count:N0} shape(s) in {timer.Elapsed.TotalSeconds:F1}s; " + string.Join(", ", levels);
+        var profiles = deformParts.Select(part => part.Variant!.VariantId).Distinct(StringComparer.Ordinal).Count();
+        result.Report = $"ProxyLOD: {jobs.Count:N0} shape(s) in {timer.Elapsed.TotalSeconds:F1}s; " + string.Join(", ", levels)
+            + (settings.ProfileStandIns ? $"; {profiles:N0} profile prism variant(s)" : "");
         log("  " + result.Report);
         return result;
     }

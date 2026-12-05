@@ -1,0 +1,326 @@
+namespace RvmSharp.XRSlicing.Proxy;
+
+using Deform;
+using Geometry;
+
+/// <summary>
+/// How well a level's parts stand in for the template, measured on what is drawn (the shared meshes
+/// placed by the parts): cost, silhouette and size.
+/// </summary>
+/// <param name="Triangles">Triangles drawn for the level.</param>
+/// <param name="CostRatio"><paramref name="Triangles"/> over the template's.</param>
+/// <param name="Silhouette">Worst view: silhouette pixels shared by both over pixels covered by either (1 = identical).</param>
+/// <param name="MeanSilhouette">The same, averaged over the views.</param>
+/// <param name="Missing">Worst view: share of the template's silhouette the parts leave open.</param>
+/// <param name="Added">Worst view: silhouette the parts add, as a share of the template's.</param>
+/// <param name="Size">Largest difference in extent along an OBB axis, relative to the template's extent there.</param>
+public readonly record struct LevelQuality(int Triangles, double CostRatio, double Silhouette, double MeanSilhouette, double Missing, double Added, double Size)
+{
+    public static LevelQuality Self(int templateTriangles) => new(templateTriangles, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0);
+
+    /// <summary>
+    /// Whether the stand-in may replace the template at a fitted level (0 = L1): cheap enough, close enough in
+    /// silhouette and in size. A stand-in that looks the same and costs no more always may.
+    /// </summary>
+    public bool Passes(int level, ProxySettings settings)
+    {
+        if (CostRatio <= 1.0 && Silhouette >= 0.98 && Size <= 0.02)
+            return true;
+        var minimum = level < settings.MinSilhouette.Length ? settings.MinSilhouette[level] : 0.0;
+        // a stand-in that is hard to tell from the template is worth a smaller saving
+        var close = settings.CloseSilhouette > 0.0 && MeanSilhouette >= settings.CloseSilhouette;
+        var maxCost = close ? Math.Max(settings.MaxCostRatio, settings.MaxCloseCostRatio) : settings.MaxCostRatio;
+        return (settings.MaxCostRatio <= 0.0 || CostRatio <= maxCost)
+            && MeanSilhouette >= minimum
+            && (settings.MaxSizeError <= 0.0 || Size <= settings.MaxSizeError);
+    }
+}
+
+public static class ProxyQuality
+{
+    /// <summary>The three OBB axes and the four body diagonals.</summary>
+    public const int Views = 7;
+
+    private static readonly (Vec3[] Vertices, int[] Triangles) BoxMesh = Shared(ProxyMeshes.Box);
+    private static readonly (Vec3[] Vertices, int[] Triangles) CylinderMesh = Shared(ProxyMeshes.Cylinder);
+    private static readonly (Vec3[] Vertices, int[] Triangles) CylinderLowMesh = Shared(ProxyMeshes.CylinderLow);
+
+    private static (Vec3[], int[]) Shared(string id)
+    {
+        var (vertices, _, triangles, _) = ProxyMeshes.Mesh(id);
+        return (vertices, triangles);
+    }
+
+    /// <summary>
+    /// Triangles the sectorJob draws for a part at a fitted level (0 = L1): a box thinner than the level's
+    /// plane fraction becomes a plane, the last fitted level uses the 6-sided cylinder.
+    /// </summary>
+    public static int PartTriangles(ProxyPart part, int level, int templateTriangles, ProxySettings settings)
+    {
+        switch (part.Kind)
+        {
+            case ProxyPartKind.Self:
+                return templateTriangles;
+            case ProxyPartKind.Cylinder:
+                return (level == ProxyFitter.FittedLevels - 1 ? CylinderLowMesh : CylinderMesh).Triangles.Length / 3;
+            case ProxyPartKind.Box:
+            {
+                double[] sides = [part.Matrix.Linear.Column(0).Length, part.Matrix.Linear.Column(1).Length, part.Matrix.Linear.Column(2).Length];
+                Array.Sort(sides);
+                var fraction = level < settings.PlaneFractions.Length ? settings.PlaneFractions[level] : 0.0;
+                return sides[0] < fraction * sides[1] ? 4 : 12;
+            }
+            case ProxyPartKind.Deform:
+                return DeformableTemplates.CanonicalMesh(part.Variant!.Kind, part.Variant.Segments, part.Variant.Caps).Triangles.Length / 3;
+            default:
+                return 12;
+        }
+    }
+
+    public static int LevelTriangles(ProxyPart[] parts, int level, int templateTriangles, ProxySettings settings) =>
+        parts.Sum(part => PartTriangles(part, level, templateTriangles, settings));
+
+    /// <summary>The drawn mesh of a level's parts in template-local space (nothing for <c>self</c> parts).</summary>
+    public static (Vec3[] Vertices, int[] Triangles) LevelMesh(ProxyPart[] parts, int level)
+    {
+        var vertices = new List<Vec3>();
+        var triangles = new List<int>();
+        foreach (var part in parts)
+        {
+            if (part.Kind == ProxyPartKind.Self)
+                continue;
+            var offset = vertices.Count;
+            if (part.Kind == ProxyPartKind.Deform)
+            {
+                var fit = part.Variant!;
+                foreach (var v in DeformableTemplates.Deform(fit.Kind, fit.Segments, fit.Variant))
+                    vertices.Add(part.Matrix.Apply(v));
+                foreach (var index in DeformableTemplates.CanonicalMesh(fit.Kind, fit.Segments, fit.Caps).Triangles)
+                    triangles.Add(offset + index);
+                continue;
+            }
+            var mesh = part.Kind == ProxyPartKind.Cylinder
+                ? (level == ProxyFitter.FittedLevels - 1 ? CylinderLowMesh : CylinderMesh)
+                : BoxMesh;
+            foreach (var v in mesh.Vertices)
+                vertices.Add(part.Matrix.Apply(v));
+            foreach (var index in mesh.Triangles)
+                triangles.Add(offset + index);
+        }
+        return (vertices.ToArray(), triangles.ToArray());
+    }
+
+    public static LevelQuality Measure(
+        Vec3[] vertices,
+        int[] triangles,
+        Affine obb,
+        ProxyPart[] parts,
+        int level,
+        ProxySettings settings,
+        Action<int, byte[], int, int>? onView = null
+    )
+    {
+        var templateTriangles = triangles.Length / 3;
+        if (parts.Length > 0 && parts.All(part => part.Kind == ProxyPartKind.Self))
+            return LevelQuality.Self(templateTriangles);
+        var drawn = LevelTriangles(parts, level, templateTriangles, settings);
+        var (proxyVertices, proxyTriangles) = LevelMesh(parts, level);
+        return MeasureMesh(vertices, triangles, obb, proxyVertices, proxyTriangles, drawn, settings, onView);
+    }
+
+    /// <summary>The same for any stand-in mesh in template-local space, drawn with <paramref name="drawn"/> triangles.</summary>
+    public static LevelQuality MeasureMesh(
+        Vec3[] vertices,
+        int[] triangles,
+        Affine obb,
+        Vec3[] proxyVertices,
+        int[] proxyTriangles,
+        int drawn,
+        ProxySettings settings,
+        Action<int, byte[], int, int>? onView = null
+    )
+    {
+        var templateTriangles = triangles.Length / 3;
+        var cost = drawn / (double)Math.Max(templateTriangles, 1);
+        if (proxyTriangles.Length == 0)
+            return new LevelQuality(drawn, cost, 0.0, 0.0, 1.0, 0.0, 1.0);
+
+        var frame = Frame(obb);
+        var used = new bool[vertices.Length];
+        foreach (var index in triangles)
+            used[index] = true;
+
+        // extents along the OBB axes
+        var size = 0.0;
+        var templateExtent = new double[3];
+        var proxyExtent = new double[3];
+        for (var axis = 0; axis < 3; axis++)
+        {
+            double low = double.MaxValue, high = double.MinValue;
+            for (var i = 0; i < vertices.Length; i++)
+            {
+                if (!used[i])
+                    continue;
+                var t = Vec3.Dot(vertices[i], frame[axis]);
+                low = Math.Min(low, t);
+                high = Math.Max(high, t);
+            }
+            templateExtent[axis] = high - low;
+            low = double.MaxValue;
+            high = double.MinValue;
+            foreach (var v in proxyVertices)
+            {
+                var t = Vec3.Dot(v, frame[axis]);
+                low = Math.Min(low, t);
+                high = Math.Max(high, t);
+            }
+            proxyExtent[axis] = high - low;
+        }
+        var longest = Math.Max(templateExtent.Max(), 1.0e-12);
+        for (var axis = 0; axis < 3; axis++)
+            size = Math.Max(size, Math.Abs(proxyExtent[axis] - templateExtent[axis]) / Math.Max(templateExtent[axis], 0.1 * longest));
+
+        double silhouette = 1.0, missing = 0.0, added = 0.0, sum = 0.0;
+        var resolution = Math.Max(settings.SilhouetteResolution, 8);
+        var tu = new double[vertices.Length];
+        var tv = new double[vertices.Length];
+        var pu = new double[proxyVertices.Length];
+        var pv = new double[proxyVertices.Length];
+        byte[] mask = [];
+        for (var view = 0; view < Views; view++)
+        {
+            var (u, v) = ViewAxes(frame, view);
+            double lowU = double.MaxValue, lowV = double.MaxValue, highU = double.MinValue, highV = double.MinValue;
+            for (var i = 0; i < vertices.Length; i++)
+            {
+                tu[i] = Vec3.Dot(vertices[i], u);
+                tv[i] = Vec3.Dot(vertices[i], v);
+                if (!used[i])
+                    continue;
+                lowU = Math.Min(lowU, tu[i]);
+                highU = Math.Max(highU, tu[i]);
+                lowV = Math.Min(lowV, tv[i]);
+                highV = Math.Max(highV, tv[i]);
+            }
+            for (var i = 0; i < proxyVertices.Length; i++)
+            {
+                pu[i] = Vec3.Dot(proxyVertices[i], u);
+                pv[i] = Vec3.Dot(proxyVertices[i], v);
+                lowU = Math.Min(lowU, pu[i]);
+                highU = Math.Max(highU, pu[i]);
+                lowV = Math.Min(lowV, pv[i]);
+                highV = Math.Max(highV, pv[i]);
+            }
+            var scale = (resolution - 2) / Math.Max(Math.Max(highU - lowU, highV - lowV), 1.0e-12);
+            var width = Math.Clamp((int)Math.Ceiling((highU - lowU) * scale) + 2, 3, resolution);
+            var height = Math.Clamp((int)Math.Ceiling((highV - lowV) * scale) + 2, 3, resolution);
+            if (mask.Length < width * height)
+                mask = new byte[resolution * resolution];
+            Array.Clear(mask, 0, width * height);
+            Raster(mask, 1, width, height, tu, tv, triangles, lowU, lowV, scale);
+            Raster(mask, 2, width, height, pu, pv, proxyTriangles, lowU, lowV, scale);
+            int both = 0, either = 0, template = 0;
+            for (var i = 0; i < width * height; i++)
+            {
+                var value = mask[i];
+                if (value == 0)
+                    continue;
+                either++;
+                if (value == 3)
+                    both++;
+                if ((value & 1) != 0)
+                    template++;
+            }
+            var shared = either > 0 ? both / (double)either : 1.0;
+            silhouette = Math.Min(silhouette, shared);
+            sum += shared;
+            if (template > 0)
+            {
+                missing = Math.Max(missing, (template - both) / (double)template);
+                added = Math.Max(added, (either - template) / (double)template);
+            }
+            onView?.Invoke(view, mask, width, height);
+        }
+        return new LevelQuality(drawn, cost, silhouette, sum / Views, missing, added, size);
+    }
+
+    /// <summary>Orthonormal OBB axes; a flat side takes the direction the others leave.</summary>
+    private static Vec3[] Frame(Affine obb)
+    {
+        var columns = new[] { obb.Linear.Column(0), obb.Linear.Column(1), obb.Linear.Column(2) };
+        var order = new[] { 0, 1, 2 };
+        Array.Sort(order, (a, b) => columns[b].LengthSquared.CompareTo(columns[a].LengthSquared));
+        var frame = new Vec3[3];
+        var first = columns[order[0]];
+        frame[order[0]] = first.Length > 1.0e-30 ? first / first.Length : new Vec3(1, 0, 0);
+        var second = columns[order[1]] - frame[order[0]] * Vec3.Dot(columns[order[1]], frame[order[0]]);
+        if (second.Length <= 1.0e-9 * Math.Max(first.Length, 1.0e-30))
+        {
+            var helper = Math.Abs(frame[order[0]].X) < 0.9 ? new Vec3(1, 0, 0) : new Vec3(0, 1, 0);
+            second = Vec3.Cross(frame[order[0]], helper);
+        }
+        frame[order[1]] = second / second.Length;
+        frame[order[2]] = Vec3.Cross(frame[order[0]], frame[order[1]]);
+        return frame;
+    }
+
+    private static (Vec3 U, Vec3 V) ViewAxes(Vec3[] frame, int view)
+    {
+        if (view < 3)
+            return (frame[(view + 1) % 3], frame[(view + 2) % 3]);
+        var k = view - 3;
+        var direction = frame[0] * ((k & 1) == 0 ? 1.0 : -1.0) + frame[1] * ((k & 2) == 0 ? 1.0 : -1.0) + frame[2];
+        direction /= direction.Length;
+        var u = Vec3.Cross(direction, frame[2]);
+        u /= u.Length;
+        return (u, Vec3.Cross(direction, u));
+    }
+
+    /// <summary>Sets <paramref name="bit"/> for every pixel a triangle covers (pixel centres) or one of its edges crosses.</summary>
+    internal static void Raster(byte[] mask, byte bit, int width, int height, double[] us, double[] vs, int[] triangles, double lowU, double lowV, double scale)
+    {
+        for (var t = 0; t + 2 < triangles.Length; t += 3)
+        {
+            double ax = (us[triangles[t]] - lowU) * scale + 1, ay = (vs[triangles[t]] - lowV) * scale + 1;
+            double bx = (us[triangles[t + 1]] - lowU) * scale + 1, by = (vs[triangles[t + 1]] - lowV) * scale + 1;
+            double cx = (us[triangles[t + 2]] - lowU) * scale + 1, cy = (vs[triangles[t + 2]] - lowV) * scale + 1;
+            Line(mask, bit, width, height, ax, ay, bx, by);
+            Line(mask, bit, width, height, bx, by, cx, cy);
+            Line(mask, bit, width, height, cx, cy, ax, ay);
+            var area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+            if (Math.Abs(area) < 1.0e-9)
+                continue;
+            var sign = area > 0 ? 1.0 : -1.0;
+            var x0 = Math.Max((int)Math.Floor(Math.Min(ax, Math.Min(bx, cx))), 0);
+            var x1 = Math.Min((int)Math.Floor(Math.Max(ax, Math.Max(bx, cx))), width - 1);
+            var y0 = Math.Max((int)Math.Floor(Math.Min(ay, Math.Min(by, cy))), 0);
+            var y1 = Math.Min((int)Math.Floor(Math.Max(ay, Math.Max(by, cy))), height - 1);
+            for (var y = y0; y <= y1; y++)
+            {
+                var py = y + 0.5;
+                for (var x = x0; x <= x1; x++)
+                {
+                    var px = x + 0.5;
+                    if (
+                        sign * ((bx - ax) * (py - ay) - (by - ay) * (px - ax)) >= 0
+                        && sign * ((cx - bx) * (py - by) - (cy - by) * (px - bx)) >= 0
+                        && sign * ((ax - cx) * (py - cy) - (ay - cy) * (px - cx)) >= 0
+                    )
+                        mask[y * width + x] |= bit;
+                }
+            }
+        }
+    }
+
+    private static void Line(byte[] mask, byte bit, int width, int height, double ax, double ay, double bx, double by)
+    {
+        var steps = (int)Math.Ceiling(2.0 * Math.Max(Math.Abs(bx - ax), Math.Abs(by - ay))) + 1;
+        for (var k = 0; k <= steps; k++)
+        {
+            var s = k / (double)steps;
+            var x = Math.Clamp((int)Math.Floor(ax + (bx - ax) * s), 0, width - 1);
+            var y = Math.Clamp((int)Math.Floor(ay + (by - ay) * s), 0, height - 1);
+            mask[y * width + x] |= bit;
+        }
+    }
+}

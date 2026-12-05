@@ -20,6 +20,49 @@ internal sealed class BenchProxyOptions
     public int SingleThreadSample { get; init; }
 }
 
+[Verb("audit-proxy", HelpText = "Fit ProxyLOD ladders for template libraries and measure them against the templates: cost, silhouette and size, weighted by use.")]
+internal sealed class AuditProxyOptions
+{
+    [Option("library", Required = true, Separator = ';', HelpText = "Folders with *.deduplicated.obj template libraries (e.g. 3_XRSlicing_Optimized).")]
+    public IEnumerable<string> Libraries { get; init; } = [];
+
+    [Option("templates", HelpText = "The sectorJob's templates.csv: limits the audit to templates placed as meshes and weights them by useCount.")]
+    public string? Templates { get; init; }
+
+    [Option('o', "output", HelpText = "Folder for proxy-audit.json, proxy-audit.csv and the pictures.")]
+    public string? Output { get; init; }
+
+    [Option("pictures", Default = 40)]
+    public int Pictures { get; init; }
+
+    [Option('t', "threads", Default = 0)]
+    public int Threads { get; init; }
+
+    [Option("proxy-budgets", Default = "8,3")]
+    public string ProxyBudgets { get; init; } = "";
+
+    [Option("proxy-overfill", Default = "1.0,0.5")]
+    public string ProxyOverfill { get; init; } = "";
+
+    [Option("proxy-max-cost", Default = 0.5, HelpText = "A stand-in may draw at most this share of the template's triangles, else the level stays the template; 0 = off.")]
+    public double ProxyMaxCost { get; init; }
+
+    [Option("proxy-min-silhouette", Default = "0.8,0.7,0.5", HelpText = "Per level L1,L2,L3: least silhouette shared with the template (mean of seven views); 0 = off.")]
+    public string ProxyMinSilhouette { get; init; } = "";
+
+    [Option("proxy-max-size-error", Default = 0.15, HelpText = "Most a stand-in's extent may differ from the template's along an OBB axis; 0 = off.")]
+    public double ProxyMaxSizeError { get; init; }
+
+    [Option("no-proxy-profiles", Default = false, HelpText = "Measure without profile prism stand-ins (boxes, cylinders and the template only).")]
+    public bool NoProxyProfiles { get; init; }
+
+    [Option("no-gates", Default = false, HelpText = "Measure the plain fit: every level is the fitted stand-in.")]
+    public bool NoGates { get; init; }
+
+    [Option("deformables", Default = false, HelpText = "Also fit deformable primitives (profile prism, lathe, loft) and report what they would add as stand-ins and as template replacements.")]
+    public bool Deformables { get; init; }
+}
+
 [Verb("bench-dedup", HelpText = "Deduplicate one template-library OBJ in memory and report timings (prototype gate).")]
 internal sealed class BenchDedupOptions
 {
@@ -172,19 +215,61 @@ internal sealed class RunOptions
 
     [Option("proxy-error-samples", Default = 8_000)]
     public int ProxyErrorSamples { get; init; }
+
+    [Option("proxy-max-cost", Default = 0.5, HelpText = "A level's stand-in may draw at most this share of the template's triangles; otherwise the level stays the template itself (drawn with its mesh LODs). 0 = off.")]
+    public double ProxyMaxCost { get; init; }
+
+    [Option("proxy-min-silhouette", Default = "0.8,0.7,0.5", HelpText = "Per level L1,L2,L3: least silhouette a stand-in must share with the template (mean of seven views). 0 = off.")]
+    public string ProxyMinSilhouette { get; init; } = "";
+
+    [Option("proxy-max-size-error", Default = 0.15, HelpText = "Most a stand-in's extent may differ from the template's along an OBB axis. 0 = off.")]
+    public double ProxyMaxSizeError { get; init; }
+
+    [Option("no-proxy-profiles", Default = false, HelpText = "Do not use profile prisms (variants of t-deform-prism-N: an outline extruded along an axis) as stand-ins; levels are boxes, cylinders or the template itself.")]
+    public bool NoProxyProfiles { get; init; }
 }
 
 internal static class Program
 {
     private static int Main(string[] args) =>
         Parser
-            .Default.ParseArguments<RunOptions, BenchDedupOptions, BenchProxyOptions>(args)
+            .Default.ParseArguments<RunOptions, BenchDedupOptions, BenchProxyOptions, AuditProxyOptions>(args)
             .MapResult(
                 (RunOptions options) => Run(options),
                 (BenchDedupOptions options) => Benchmarks.BenchDedup(options),
                 (BenchProxyOptions options) => Benchmarks.BenchProxy(options),
+                (AuditProxyOptions options) => Audit(options),
                 _ => 1
             );
+
+    private static int Audit(AuditProxyOptions options)
+    {
+        var settings = new ProxySettings
+        {
+            Budgets = Numbers(options.ProxyBudgets).Select(v => (int)v).ToArray(),
+            Overfill = Numbers(options.ProxyOverfill),
+            MaxCostRatio = options.ProxyMaxCost,
+            MinSilhouette = Numbers(options.ProxyMinSilhouette),
+            MaxSizeError = options.ProxyMaxSizeError,
+            ProfileStandIns = !options.NoProxyProfiles,
+        };
+        if (options.NoGates)
+            settings = settings.WithoutGates();
+        var started = Stopwatch.StartNew();
+        return ProxyAudit.Run(
+            new ProxyAudit.Options
+            {
+                Libraries = options.Libraries.ToList(),
+                Templates = options.Templates,
+                Output = options.Output,
+                Pictures = options.Pictures,
+                Threads = options.Threads > 0 ? options.Threads : Environment.ProcessorCount,
+                Deformables = options.Deformables,
+            },
+            settings,
+            message => Console.WriteLine($"[{started.Elapsed:mm\\:ss}] {message}")
+        );
+    }
 
     private static double[] Numbers(string text) =>
         text.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
@@ -248,6 +333,10 @@ internal static class Program
                     CylinderRadius = options.ProxyCylinderRadius,
                     MaxSamples = options.ProxyMaxSamples,
                     ErrorSamples = options.ProxyErrorSamples,
+                    MaxCostRatio = options.ProxyMaxCost,
+                    MinSilhouette = Numbers(options.ProxyMinSilhouette),
+                    MaxSizeError = options.ProxyMaxSizeError,
+                    ProfileStandIns = !options.NoProxyProfiles,
                 },
         };
         var started = Stopwatch.StartNew();
@@ -260,7 +349,8 @@ internal static class Benchmarks
 
     internal static int BenchProxy(BenchProxyOptions options)
     {
-        var settings = new ProxySettings();
+        // the Python reference has no gates
+        var settings = new ProxySettings().WithoutGates();
         settings.Validate();
         var (objects, _) = ObjReader.Read(options.Obj);
         var templates = objects
