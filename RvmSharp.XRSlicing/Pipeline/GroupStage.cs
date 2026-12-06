@@ -44,6 +44,18 @@ public sealed record GroupSettings
     public int MaxGroupMembers { get; init; } = 5000;
 
     public int MaxGroupTriangles { get; init; } = 40_000;
+
+    /// <summary>
+    /// Leave out the stand-ins of placements that lie inside a shell of their own tag: a cylinder or box (a vessel,
+    /// a cabinet) at least <see cref="EnvelopeMinSize"/> across. Baffles and internals then no longer stick out of
+    /// the vessel at a distance; up close the templates are drawn as before.
+    /// </summary>
+    public bool Envelopes { get; init; } = true;
+
+    public double EnvelopeMinSize { get; init; } = 1.0;
+
+    /// <summary>How far (m) outside the shell a placement may reach and still count as inside.</summary>
+    public double EnvelopeTolerance { get; init; } = 0.02;
 }
 
 /// <summary>One stand-in set for several placements, in world space. The owner draws it; the other members draw nothing at its levels.</summary>
@@ -144,7 +156,7 @@ public static partial class GroupStage
             Settings = settings,
         };
         var placements = sources.Placements;
-        var tags = settings.Metadata != null && (settings.TagFilter || settings.EvaluateTagProxies) ? TagIndex.Read(settings.Metadata, sources, threads, log) : null;
+        var tags = settings.Metadata != null && (settings.TagFilter || settings.EvaluateTagProxies || settings.Envelopes) ? TagIndex.Read(settings.Metadata, sources, threads, log) : null;
 
         // 1. keys per row: the primitive it was split from, and its tag
         var beamKeys = new Dictionary<(int File, string Source), List<(int Row, string Id)>>();
@@ -277,9 +289,143 @@ public static partial class GroupStage
             }
             if (settings.EvaluateTagProxies)
                 result.Report["tagProxies"] = EvaluateTags(context, tagGroups.Select(g => g.Value).ToArray(), options, log);
+            if (settings.Envelopes)
+            {
+                // 4. shells: what lies inside a vessel or cabinet of its own tag draws nothing at the stand-in levels
+                var inside = new ConcurrentBag<(string Id, string Tag, string Shell, int Triangles, string Discipline)>();
+                var shells = 0;
+                Parallel.For(0, tagGroups.Length, options, i =>
+                {
+                    if (tagGroups[i].Value.Count > settings.MaxGroupMembers)
+                        return;
+                    var members = tagGroups[i].Value.Select(m => context.Resolve(m.Row, m.Id)).ToArray();
+                    var found = Enclosed(context, members);
+                    if (found.Count == 0)
+                        return;
+                    Interlocked.Add(ref shells, found.Select(f => f.Shell).Distinct().Count());
+                    var discipline = CompactCsv.Text(DisciplineOf(placements, members[0].Row));
+                    foreach (var (index, shell) in found)
+                        inside.Add((members[index].InstanceId, tags.Name(tagGroups[i].Key.Tag), members[shell].InstanceId, context.Mesh(members[index]).Triangles.Length / 3, discipline));
+                });
+                var all = (1 << ProxyFitter.FittedLevels) - 1;
+                var masks = result.Drops.ToDictionary(d => d.InstanceId, d => d.DropMask, StringComparer.Ordinal);
+                foreach (var item in inside)
+                    masks[item.Id] = all;
+                result.Drops.Clear();
+                result.Drops.AddRange(masks.OrderBy(d => d.Key, StringComparer.Ordinal).Select(d => (d.Key, d.Value)));
+                log($"  inside a shell of their tag: {inside.Count:N0} placement(s) ({inside.Sum(e => (long)e.Triangles):N0} triangles) in {shells:N0} shell(s); no stand-ins for them");
+                result.Report["envelopes"] = new
+                {
+                    shells,
+                    enclosedPlacements = inside.Count,
+                    enclosedTriangles = inside.Sum(e => (long)e.Triangles),
+                    byDiscipline = inside.GroupBy(e => e.Discipline).OrderBy(g => g.Key, StringComparer.Ordinal).ToDictionary(g => g.Key, g => new { placements = g.Count(), triangles = g.Sum(e => (long)e.Triangles) }),
+                    largest = inside.GroupBy(e => (e.Tag, e.Shell)).OrderByDescending(g => g.Sum(e => (long)e.Triangles)).Take(20).Select(g => new { tag = g.Key.Tag, shell = g.Key.Shell, placements = g.Count(), triangles = g.Sum(e => (long)e.Triangles) }),
+                };
+            }
         }
         log($"  groups in {timer.Elapsed.TotalSeconds:F1}s");
         return result;
+    }
+
+    private static ReadOnlySpan<byte> DisciplineOf(PlacementStore placements, int row)
+    {
+        Span<Range> scratch = stackalloc Range[CompactCsv.Columns.Length + 1];
+        var line = placements.Line(row);
+        CompactCsv.Split(line, scratch);
+        return line[scratch[CompactCsv.Discipline]];
+    }
+
+    /// <summary>
+    /// Members that lie inside a shell among them, with the shell. A shell is a member whose mesh is a cylinder
+    /// (every vertex on a round surface about one axis of its box) or the unit cube, at least
+    /// <see cref="GroupSettings.EnvelopeMinSize"/> across in every direction. A member is inside when all its
+    /// vertices are, within the tolerance; a shell is never inside another of the same size.
+    /// </summary>
+    private static List<(int Index, int Shell)> Enclosed(Context context, Member[] members)
+    {
+        var settings = context.Settings;
+        var found = new List<(int, int)>();
+        var worlds = new Vec3[]?[members.Length];
+        Vec3[] World(int m) => worlds[m] ??= context.Mesh(members[m]).Vertices.Select(members[m].World.Apply).ToArray();
+
+        // shells: unit shape (cube, or cylinder of radius 0.5 about z) to world
+        var shells = new List<(int Member, Mat3 Inverse, Vec3 Centre, Vec3 Size, bool Round, double Volume)>();
+        for (var m = 0; m < members.Length; m++)
+        {
+            var ladder = members[m].Ladder;
+            if (ladder == null)
+                continue;
+            var box = members[m].World * ladder.Obb;
+            var size = new Vec3(box.Linear.Column(0).Length, box.Linear.Column(1).Length, box.Linear.Column(2).Length);
+            if (Math.Min(size.X, Math.Min(size.Y, size.Z)) < settings.EnvelopeMinSize || Math.Abs(box.Linear.Determinant) < 1.0e-12)
+                continue;
+            var inverse = box.Linear.Inverse();
+            if (members[m].Template.IsUnitCube)
+            {
+                shells.Add((m, inverse, box.Translation, size, false, size.X * size.Y * size.Z));
+                continue;
+            }
+            // round about one axis of the box: the two other sides equal, every vertex at the radius
+            var vertices = World(m);
+            if (vertices.Length < 12)
+                continue;
+            for (var axis = 0; axis < 3; axis++)
+            {
+                int u = (axis + 1) % 3, v = (axis + 2) % 3;
+                if (Math.Abs(size[u] - size[v]) > 0.03 * Math.Max(size[u], size[v]))
+                    continue;
+                var round = true;
+                foreach (var vertex in vertices)
+                {
+                    var local = inverse.Transform(vertex - box.Translation);
+                    var radius = Math.Sqrt(local[u] * local[u] + local[v] * local[v]);
+                    // a many-sided prism's corners are on the circle; cap centres are on the axis
+                    if (Math.Abs(radius - 0.5) > 0.03 && radius > 0.03)
+                    {
+                        round = false;
+                        break;
+                    }
+                }
+                if (!round)
+                    continue;
+                // unit cylinder about z: permute the box's axes so that `axis` is last
+                var turned = Mat3.FromColumns(box.Linear.Column(u), box.Linear.Column(v), box.Linear.Column(axis));
+                shells.Add((m, turned.Inverse(), box.Translation, new Vec3(size[u], size[v], size[axis]), true, Math.PI / 4.0 * size[u] * size[v] * size[axis]));
+                break;
+            }
+        }
+        if (shells.Count == 0)
+            return found;
+        var isShell = shells.ToDictionary(s => s.Member, s => s.Volume);
+        for (var m = 0; m < members.Length; m++)
+        {
+            foreach (var shell in shells)
+            {
+                if (shell.Member == m || (isShell.TryGetValue(m, out var volume) && volume >= 0.5 * shell.Volume))
+                    continue;
+                var tolerance = Vec3.Divide(new Vec3(settings.EnvelopeTolerance, settings.EnvelopeTolerance, settings.EnvelopeTolerance), shell.Size);
+                var inside = true;
+                foreach (var vertex in World(m))
+                {
+                    var local = shell.Inverse.Transform(vertex - shell.Centre);
+                    if (Math.Abs(local.Z) > 0.5 + tolerance.Z
+                        || (shell.Round
+                            ? Math.Sqrt(local.X * local.X + local.Y * local.Y) > 0.5 + Math.Max(tolerance.X, tolerance.Y)
+                            : Math.Abs(local.X) > 0.5 + tolerance.X || Math.Abs(local.Y) > 0.5 + tolerance.Y))
+                    {
+                        inside = false;
+                        break;
+                    }
+                }
+                if (inside)
+                {
+                    found.Add((m, shell.Member));
+                    break;
+                }
+            }
+        }
+        return found;
     }
 
     private static void Add<TKey>(Dictionary<TKey, List<(int, string)>> map, TKey key, (int, string) value)

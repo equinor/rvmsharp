@@ -239,6 +239,9 @@ internal sealed class RunOptions
 
     [Option("evaluate-tag-proxies", Default = false, HelpText = "Also fit one stand-in set per tag (in cells) and report what it would save; nothing is written for it.")]
     public bool EvaluateTagProxies { get; init; }
+
+    [Option("no-envelopes", Default = false, HelpText = "Keep the stand-ins of placements that lie inside a vessel or cabinet of their own tag.")]
+    public bool NoEnvelopes { get; init; }
 }
 
 internal static class Program
@@ -350,6 +353,7 @@ internal static class Program
                     Metadata = Metadata(options),
                     TagFilter = !options.NoTagFilter,
                     EvaluateTagProxies = options.EvaluateTagProxies,
+                    Envelopes = !options.NoEnvelopes,
                 },
             Proxy = options.NoProxy
                 ? null
