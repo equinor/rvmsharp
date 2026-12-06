@@ -192,6 +192,9 @@ internal sealed class RunOptions
     [Option("proxy-budgets", Default = "8,3")]
     public string ProxyBudgets { get; init; } = "";
 
+    [Option("proxy-solids-budget", Default = 24, HelpText = "Most boxes of the HLOD solids of a template that stays itself at L2, when its L1 fit used its whole budget.")]
+    public int ProxySolidsBudget { get; init; }
+
     [Option("proxy-overfill", Default = "1.0,0.5")]
     public string ProxyOverfill { get; init; } = "";
 
@@ -360,6 +363,7 @@ internal static class Program
                 : new ProxySettings
                 {
                     Budgets = Numbers(options.ProxyBudgets).Select(v => (int)v).ToArray(),
+                    SolidsBudget = options.ProxySolidsBudget,
                     Overfill = Numbers(options.ProxyOverfill),
                     Resolution = options.ProxyResolution,
                     MinCells = options.ProxyMinCells,

@@ -6,6 +6,13 @@ public sealed record ProxySettings
     /// <summary>Most parts at L1 and L2; L3 is always one part.</summary>
     public int[] Budgets { get; init; } = [8, 3];
 
+    /// <summary>
+    /// Most parts of the solids written for the HLOD fit of a template that stays itself at L2 (never drawn), when
+    /// its L1 fit used its whole budget: a large sparse template (escape route markings over a deck) is then a set
+    /// of strips instead of a few plates over it.
+    /// </summary>
+    public int SolidsBudget { get; init; } = 24;
+
     /// <summary>Weight of the empty cells a part adds, at L1 and L2.</summary>
     public double[] Overfill { get; init; } = [1.0, 0.5];
 

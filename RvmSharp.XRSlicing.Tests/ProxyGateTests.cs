@@ -104,6 +104,76 @@ public class ProxyGateTests
         Assert.That(ladder.Errors, Is.Ordered);
     }
 
+    [TestCase(32)]
+    [TestCase(10)]
+    public void OpenTube_IsAFullCylinderForTheHlod(int sides)
+    {
+        // a shell course without ends, as a vessel's: the fit keeps its bore open, the HLOD wants it closed. Ten sides leave
+        // some of the sixteen directions the round test looks in without a corner.
+        var (prism, _) = Prism(sides, 0.5, 1.0);
+        var triangles = new List<int>();
+        for (var k = 0; k < sides; k++)
+        {
+            int b0 = k, b1 = (k + 1) % sides, t1 = sides + (k + 1) % sides, t0 = sides + k;
+            triangles.AddRange([b0, b1, t1, b0, t1, t0]);
+        }
+        var settings = new ProxySettings();
+        var obb = new Affine(Mat3.Diagonal(new Vec3(1.0, 1.0, 1.0)), Vec3.Zero);
+        var slabs = new[] { new ProxyPart(ProxyPartKind.Box, new Affine(Mat3.Diagonal(new Vec3(0.06, 0.9, 1.0)), new Vec3(0.47, 0, 0))) };
+
+        var solids = ProxyFitter.HlodSolids(prism, triangles.ToArray(), obb, slabs, settings);
+
+        Assert.That(solids, Is.Not.Null);
+        Assert.That(solids!.Select(part => part.Kind), Is.EqualTo(new[] { ProxyPartKind.Cylinder }));
+        Assert.That(solids[0].Matrix.Linear.Column(2).Length, Is.EqualTo(1.0).Within(1e-9), "along the tube's axis");
+    }
+
+    [Test]
+    public void DishedHead_IsACylinderForTheHlod_NotACrossOfBoxes()
+    {
+        // a shallow dome on z = 0, 2 m across and 0.4 m high
+        var vertices = new List<Vec3> { new(0, 0, 0.4) };
+        const int sides = 24, rings = 4;
+        for (var ring = 1; ring <= rings; ring++)
+        {
+            var r = (double)ring / rings;
+            for (var k = 0; k < sides; k++)
+            {
+                var theta = 2.0 * Math.PI * k / sides;
+                vertices.Add(new Vec3(r * Math.Cos(theta), r * Math.Sin(theta), 0.4 * (1.0 - r * r)));
+            }
+        }
+        var triangles = new List<int>();
+        for (var k = 0; k < sides; k++)
+            triangles.AddRange([0, 1 + k, 1 + (k + 1) % sides]);
+        for (var ring = 1; ring < rings; ring++)
+        for (var k = 0; k < sides; k++)
+        {
+            int a = 1 + (ring - 1) * sides + k, b = 1 + (ring - 1) * sides + (k + 1) % sides, c = a + sides, d = b + sides;
+            triangles.AddRange([a, c, d, a, d, b]);
+        }
+        var settings = new ProxySettings();
+        var obb = new Affine(Mat3.Diagonal(new Vec3(2.0, 2.0, 0.4)), new Vec3(0, 0, 0.2));
+        var cross = new[]
+        {
+            new ProxyPart(ProxyPartKind.Box, new Affine(Mat3.Diagonal(new Vec3(2.0, 0.6, 0.2)), new Vec3(0, 0, 0.1))),
+            new ProxyPart(ProxyPartKind.Box, new Affine(Mat3.Diagonal(new Vec3(0.6, 2.0, 0.2)), new Vec3(0, 0, 0.1))),
+        };
+
+        var solids = ProxyFitter.HlodSolids(vertices.ToArray(), triangles.ToArray(), obb, cross, settings);
+
+        Assert.That(solids!.Select(part => part.Kind), Is.EqualTo(new[] { ProxyPartKind.Cylinder }));
+    }
+
+    [Test]
+    public void Box_HasNoRoundSolid()
+    {
+        var (vertices, triangles) = Prism(4, Math.Sqrt(0.5), 1.0);
+        var obb = new Affine(Mat3.Diagonal(new Vec3(1.0, 1.0, 1.0)), Vec3.Zero);
+
+        Assert.That(ProxyFitter.RoundSolid(vertices, triangles, obb, out _), Is.Null);
+    }
+
     [Test]
     public void Angle_BecomesOneProfilePrism()
     {

@@ -338,9 +338,11 @@ public static partial class GroupStage
 
     /// <summary>
     /// Members that lie inside a shell among them, with the shell. A shell is a member whose mesh is a cylinder
-    /// (every vertex on a round surface about one axis of its box) or the unit cube, at least
-    /// <see cref="GroupSettings.EnvelopeMinSize"/> across in every direction. A member is inside when all its
-    /// vertices are, within the tolerance; a shell is never inside another of the same size.
+    /// (every vertex on a round surface about one axis of its box, or on a wall up to 15% of the radius inside it)
+    /// or the unit cube, at least <see cref="GroupSettings.EnvelopeMinSize"/> across in every direction. Round
+    /// shells on one axis with the same radius, end to end, and the round heads that close them, are one vessel:
+    /// what reaches from one course into the next or into a head is inside too. A member is inside when all its
+    /// vertices are, within the tolerance; a shell is never inside another of the same size, nor in its vessel.
     /// </summary>
     private static List<(int Index, int Shell)> Enclosed(Context context, Member[] members)
     {
@@ -350,7 +352,9 @@ public static partial class GroupStage
         Vec3[] World(int m) => worlds[m] ??= context.Mesh(members[m]).Vertices.Select(members[m].World.Apply).ToArray();
 
         // shells: unit shape (cube, or cylinder of radius 0.5 about z) to world
-        var shells = new List<(int Member, Mat3 Inverse, Vec3 Centre, Vec3 Size, bool Round, double Volume)>();
+        var shells = new List<(int Member, Mat3 Inverse, Vec3 Centre, Vec3 Size, bool Round, double Volume, HashSet<int>? Parts)>();
+        // round members (shells and heads) as world cylinders: axis, centre, radius, half length
+        var rounds = new List<(int Member, Vec3 Axis, Vec3 Centre, double Radius, double Half, bool Shell)>();
         for (var m = 0; m < members.Length; m++)
         {
             var ladder = members[m].Ladder;
@@ -358,30 +362,34 @@ public static partial class GroupStage
                 continue;
             var box = members[m].World * ladder.Obb;
             var size = new Vec3(box.Linear.Column(0).Length, box.Linear.Column(1).Length, box.Linear.Column(2).Length);
-            if (Math.Min(size.X, Math.Min(size.Y, size.Z)) < settings.EnvelopeMinSize || Math.Abs(box.Linear.Determinant) < 1.0e-12)
+            if (Math.Abs(box.Linear.Determinant) < 1.0e-12)
                 continue;
+            var large = Math.Min(size.X, Math.Min(size.Y, size.Z)) >= settings.EnvelopeMinSize;
             var inverse = box.Linear.Inverse();
             if (members[m].Template.IsUnitCube)
             {
-                shells.Add((m, inverse, box.Translation, size, false, size.X * size.Y * size.Z));
+                if (large)
+                    shells.Add((m, inverse, box.Translation, size, false, size.X * size.Y * size.Z, null));
                 continue;
             }
-            // round about one axis of the box: the two other sides equal, every vertex at the radius
             var vertices = World(m);
             if (vertices.Length < 12)
                 continue;
-            for (var axis = 0; axis < 3; axis++)
+            // shells and heads of a vessel are at least the minimum size across; a lone shell in every direction
+            var across = new[] { size.X, size.Y, size.Z }.Order().ElementAt(1);
+            var added = false;
+            for (var axis = 0; axis < 3 && across >= settings.EnvelopeMinSize; axis++)
             {
                 int u = (axis + 1) % 3, v = (axis + 2) % 3;
-                if (Math.Abs(size[u] - size[v]) > 0.03 * Math.Max(size[u], size[v]))
+                if (Math.Abs(size[u] - size[v]) > 0.03 * Math.Max(size[u], size[v]) || size[u] < settings.EnvelopeMinSize)
                     continue;
                 var round = true;
                 foreach (var vertex in vertices)
                 {
                     var local = inverse.Transform(vertex - box.Translation);
                     var radius = Math.Sqrt(local[u] * local[u] + local[v] * local[v]);
-                    // a many-sided prism's corners are on the circle; cap centres are on the axis
-                    if (Math.Abs(radius - 0.5) > 0.03 && radius > 0.03)
+                    // a many-sided prism's corners are on the circle (or on the inner wall); cap centres are on the axis
+                    if ((radius > 0.53 || radius < 0.425) && radius > 0.03)
                     {
                         round = false;
                         break;
@@ -391,18 +399,32 @@ public static partial class GroupStage
                     continue;
                 // unit cylinder about z: permute the box's axes so that `axis` is last
                 var turned = Mat3.FromColumns(box.Linear.Column(u), box.Linear.Column(v), box.Linear.Column(axis));
-                shells.Add((m, turned.Inverse(), box.Translation, new Vec3(size[u], size[v], size[axis]), true, Math.PI / 4.0 * size[u] * size[v] * size[axis]));
+                if (large)
+                    shells.Add((m, turned.Inverse(), box.Translation, new Vec3(size[u], size[v], size[axis]), true, Math.PI / 4.0 * size[u] * size[v] * size[axis], null));
+                rounds.Add((m, Unit(box.Linear.Column(axis)), box.Translation, 0.25 * (size[u] + size[v]), 0.5 * size[axis], true));
+                added = true;
                 break;
             }
+            // a head (a dish, a cone) that may close a shell: round about one axis, inside its cylinder
+            if (!added && across >= settings.EnvelopeMinSize
+                && ProxyFitter.RoundSolid(context.Mesh(members[m]).Vertices, context.Mesh(members[m]).Triangles, ladder.Obb, out _) is { } head)
+            {
+                var world = members[m].World * head.Matrix;
+                var a = world.Linear.Column(0).Length;
+                var b = world.Linear.Column(1).Length;
+                if (Math.Abs(a - b) <= 0.03 * Math.Max(a, b))
+                    rounds.Add((m, Unit(world.Linear.Column(2)), world.Translation, 0.25 * (a + b), 0.5 * world.Linear.Column(2).Length, false));
+            }
         }
+        shells.AddRange(Vessels(rounds, settings.EnvelopeTolerance));
         if (shells.Count == 0)
             return found;
-        var isShell = shells.ToDictionary(s => s.Member, s => s.Volume);
+        var isShell = shells.Where(s => s.Parts == null).ToDictionary(s => s.Member, s => s.Volume);
         for (var m = 0; m < members.Length; m++)
         {
             foreach (var shell in shells)
             {
-                if (shell.Member == m || (isShell.TryGetValue(m, out var volume) && volume >= 0.5 * shell.Volume))
+                if (shell.Member == m || shell.Parts?.Contains(m) == true || (isShell.TryGetValue(m, out var volume) && volume >= 0.5 * shell.Volume))
                     continue;
                 var tolerance = Vec3.Divide(new Vec3(settings.EnvelopeTolerance, settings.EnvelopeTolerance, settings.EnvelopeTolerance), shell.Size);
                 var inside = true;
@@ -426,6 +448,81 @@ public static partial class GroupStage
             }
         }
         return found;
+    }
+
+    private static Vec3 Unit(Vec3 v) => v / Math.Max(v.Length, 1.0e-300);
+
+    /// <summary>
+    /// Vessels: round shells and heads on one axis, with one radius (3%), end to end (within the tolerance), as one
+    /// cylinder per run that holds at least two of them and a shell. Its parts are never inside it.
+    /// </summary>
+    internal static IEnumerable<(int Member, Mat3 Inverse, Vec3 Centre, Vec3 Size, bool Round, double Volume, HashSet<int>? Parts)> Vessels(
+        List<(int Member, Vec3 Axis, Vec3 Centre, double Radius, double Half, bool Shell)> rounds,
+        double tolerance
+    )
+    {
+        if (rounds.Count(r => r.Shell) == 0 || rounds.Count < 2)
+            yield break;
+        // groups on one axis with one radius
+        var group = Enumerable.Range(0, rounds.Count).ToArray();
+        int Find(int i) => group[i] == i ? i : group[i] = Find(group[i]);
+        for (var i = 0; i < rounds.Count; i++)
+        for (var j = i + 1; j < rounds.Count; j++)
+        {
+            var (a, b) = (rounds[i], rounds[j]);
+            if (Math.Abs(Vec3.Dot(a.Axis, b.Axis)) < 0.999 || Math.Abs(a.Radius - b.Radius) > 0.03 * Math.Max(a.Radius, b.Radius))
+                continue;
+            var offset = b.Centre - a.Centre;
+            var off = offset - a.Axis * Vec3.Dot(offset, a.Axis);
+            if (off.Length > 0.02 * a.Radius + tolerance)
+                continue;
+            group[Find(i)] = Find(j);
+        }
+        foreach (var members in Enumerable.Range(0, rounds.Count).GroupBy(Find).Select(g => g.ToArray()))
+        {
+            if (members.Length < 2 || !members.Any(i => rounds[i].Shell))
+                continue;
+            var lead = members.Where(i => rounds[i].Shell).MaxBy(i => rounds[i].Half);
+            var axis = rounds[lead].Axis;
+            var origin = rounds[lead].Centre;
+            var spans = members
+                .Select(i => (Index: i, Low: Vec3.Dot(rounds[i].Centre - origin, axis) - rounds[i].Half, High: Vec3.Dot(rounds[i].Centre - origin, axis) + rounds[i].Half))
+                .OrderBy(s => s.Low)
+                .ToList();
+            var run = new List<(int Index, double Low, double High)>();
+            IEnumerable<(int, Mat3, Vec3, Vec3, bool, double, HashSet<int>?)> Close()
+            {
+                if (run.Count >= 2 && run.Any(s => rounds[s.Index].Shell))
+                {
+                    var low = run.Min(s => s.Low);
+                    var high = run.Max(s => s.High);
+                    var radius = run.Max(s => rounds[s.Index].Radius);
+                    var u = Unit(Vec3.Cross(axis, Math.Abs(axis.X) < 0.9 ? new Vec3(1, 0, 0) : new Vec3(0, 1, 0)));
+                    var v = Vec3.Cross(axis, u);
+                    var linear = Mat3.FromColumns(u * (2.0 * radius), v * (2.0 * radius), axis * (high - low));
+                    var shell = run.Where(s => rounds[s.Index].Shell).MaxBy(s => rounds[s.Index].Half).Index;
+                    yield return (
+                        rounds[shell].Member,
+                        linear.Inverse(),
+                        origin + axis * (0.5 * (low + high)),
+                        new Vec3(2.0 * radius, 2.0 * radius, high - low),
+                        true,
+                        Math.PI * radius * radius * (high - low),
+                        run.Select(s => rounds[s.Index].Member).ToHashSet()
+                    );
+                }
+                run.Clear();
+            }
+            foreach (var span in spans)
+            {
+                if (run.Count > 0 && span.Low > run.Max(s => s.High) + tolerance)
+                    foreach (var vessel in Close())
+                        yield return vessel;
+                run.Add(span);
+            }
+            foreach (var vessel in Close())
+                yield return vessel;
+        }
     }
 
     private static void Add<TKey>(Dictionary<TKey, List<(int, string)>> map, TKey key, (int, string) value)

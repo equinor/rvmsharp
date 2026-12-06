@@ -174,10 +174,113 @@ public static class ProxyFitter
             ApplyGates(vertices, triangles, obb, levels, errors, errorsMax, settings, selfLevels);
             if (settings.ProfileStandIns)
                 ApplyProfiles(vertices, triangles, obb, levels, errors, errorsMax, settings, selfLevels);
-            if (levels[1].All(part => part.Kind == ProxyPartKind.Self) && ungated.All(part => part.Kind is ProxyPartKind.Box or ProxyPartKind.Cylinder))
-                solids = ungated;
+            if (levels[1].All(part => part.Kind == ProxyPartKind.Self))
+            {
+                var plain = ungated.All(part => part.Kind is ProxyPartKind.Box or ProxyPartKind.Cylinder) ? ungated : null;
+                if (plain != null && candidates != null && plain.Length >= settings.Budgets[0] && settings.SolidsBudget > settings.Budgets[0])
+                {
+                    var richer = Select(shape, candidates, settings.SolidsBudget, settings.Overfill[0], settings.MinGain);
+                    if (richer.Count > plain.Length)
+                        plain = richer.Select(i =>
+                        {
+                            var (low, high) = shape.GridBounds(candidates[i].Low, candidates[i].High);
+                            var part = MakePart(shape, low, high, settings);
+                            return new ProxyPart(part.Kind, PartMatrix(frame, part));
+                        }).ToArray();
+                }
+                solids = HlodSolids(vertices, triangles, obb, plain, settings);
+            }
         }
         return new ProxyLadder(obb, levels, errors, errorsMax) { Solids = solids };
+    }
+
+    /// <summary>
+    /// The solids the HLOD fit takes for a template that stays itself at L2. A round template is a full cylinder
+    /// there: a tube (a vessel's shell course, a duct) always, as its fit keeps the bore open and becomes a ring
+    /// of wall slabs; another round shape (a dished head, a cone) when the cylinder shows at least as much of
+    /// its silhouette as the fit, which for a dish is a cross of boxes. Otherwise the plain fit, or null.
+    /// </summary>
+    internal static ProxyPart[]? HlodSolids(Vec3[] vertices, int[] triangles, Affine obb, ProxyPart[]? plain, ProxySettings settings)
+    {
+        var round = RoundSolid(vertices, triangles, obb, out var tube);
+        if (round == null)
+            return plain;
+        if (tube || plain == null)
+            return [round];
+        var cylinder = ProxyQuality.Measure(vertices, triangles, obb, [round], 0, settings);
+        var fitted = ProxyQuality.Measure(vertices, triangles, obb, plain, 0, settings);
+        return cylinder.MeanSilhouette >= fitted.MeanSilhouette - 0.02 ? [round] : plain;
+    }
+
+    /// <summary>
+    /// The OBB as a cylinder when the template is round about one of its axes: the two other sides equal and,
+    /// seen along it, a full disc (no vertex outside the circle, and the outline reaching it all round). A tube's
+    /// vertices also all lie on the circle, or on the axis.
+    /// </summary>
+    internal static ProxyPart? RoundSolid(Vec3[] vertices, int[] triangles, Affine obb, out bool tube)
+    {
+        tube = false;
+        const int sectors = 16;
+        if (Math.Abs(obb.Linear.Determinant) < 1.0e-18 || triangles.Length == 0)
+            return null;
+        var used = new bool[vertices.Length];
+        foreach (var index in triangles)
+            used[index] = true;
+        var inverse = obb.Linear.Inverse();
+        var local = new List<Vec3>(vertices.Length);
+        for (var i = 0; i < vertices.Length; i++)
+        {
+            if (used[i])
+                local.Add(inverse.Transform(vertices[i] - obb.Translation));
+        }
+        var size = new Vec3(obb.Linear.Column(0).Length, obb.Linear.Column(1).Length, obb.Linear.Column(2).Length);
+        for (var axis = 0; axis < 3; axis++)
+        {
+            int u = (axis + 1) % 3, v = (axis + 2) % 3;
+            if (Math.Abs(size[u] - size[v]) > 0.03 * Math.Max(size[u], size[v]))
+                continue;
+            var reach = new double[sectors];
+            var inside = true;
+            var onCircle = true;
+            void Reach(Vec3 p)
+            {
+                var radius = Math.Sqrt(p[u] * p[u] + p[v] * p[v]);
+                var sector = (int)Math.Floor((Math.Atan2(p[v], p[u]) + Math.PI) / (2.0 * Math.PI) * sectors) % sectors;
+                reach[sector] = Math.Max(reach[sector], radius);
+            }
+            foreach (var p in local)
+            {
+                var radius = Math.Sqrt(p[u] * p[u] + p[v] * p[v]);
+                if (radius > 0.53)
+                {
+                    inside = false;
+                    break;
+                }
+                if (Math.Abs(radius - 0.5) > 0.03 && radius > 0.03)
+                    onCircle = false;
+                Reach(p);
+            }
+            if (!inside)
+                continue;
+            // a coarse polygon has fewer corners than sectors: its edges reach the sectors between them
+            for (var t = 0; t + 2 < triangles.Length && reach.Any(r => r < 0.45); t += 3)
+            {
+                for (var e = 0; e < 3; e++)
+                {
+                    var a = inverse.Transform(vertices[triangles[t + e]] - obb.Translation);
+                    var b = inverse.Transform(vertices[triangles[t + (e + 1) % 3]] - obb.Translation);
+                    for (var s = 1; s < 4; s++)
+                        Reach(a + (b - a) * (s / 4.0));
+                }
+            }
+            // a disc seen along the axis: the outline reaches the circle in every direction
+            if (reach.Any(r => r < 0.45))
+                continue;
+            tube = onCircle;
+            var linear = Mat3.FromColumns(obb.Linear.Column(u), obb.Linear.Column(v), obb.Linear.Column(axis));
+            return new ProxyPart(ProxyPartKind.Cylinder, new Affine(linear, obb.Translation));
+        }
+        return null;
     }
 
     /// <summary>
