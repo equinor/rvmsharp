@@ -1,7 +1,8 @@
 ﻿# Build dotnet project
-FROM mcr.microsoft.com/dotnet/sdk:8.0-noble AS build
+FROM mcr.microsoft.com/dotnet/sdk:10.0-noble AS build
 ARG BUILD_CONFIGURATION=Release
 WORKDIR /src
+COPY Directory.Packages.props .
 ADD CadRevealComposer CadRevealComposer
 ADD CadRevealComposer.Exe CadRevealComposer.Exe
 ADD CadRevealFbxProvider CadRevealFbxProvider
@@ -13,7 +14,7 @@ ADD RvmSharp RvmSharp
 RUN dotnet publish "CadRevealComposer.Exe/CadRevealComposer.Exe.csproj" -c $BUILD_CONFIGURATION -o /src/publish
 
 # Setup runtime images
-FROM mcr.microsoft.com/dotnet/runtime:8.0-noble
+FROM mcr.microsoft.com/dotnet/runtime:10.0-noble
 RUN apt update
 RUN apt install -y libxml2;
 RUN groupadd --gid 1001 echo-group
