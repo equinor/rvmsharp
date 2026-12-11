@@ -28,6 +28,9 @@ public sealed record RunSettings
 
     public string? FacetCatalog { get; init; }
 
+    /// <summary>Folder with the converter's <c>&lt;source&gt;.jsonl</c> metadata, for library template sidecars and tag groups.</summary>
+    public string? Metadata { get; init; }
+
     public required string Output { get; init; }
 
     /// <summary>Finish phase: the library phase's output (state file and unoptimised library).</summary>
@@ -100,6 +103,7 @@ public static class Runner
                     OutputWriter.PrepareFolder(settings.Output, settings.CleanOutput);
                     batchOf = OutputWriter.AssignBatches(dedup, null, settings.MinBatches);
                     var written = OutputWriter.WriteLibraries(settings.Output, settings.Group, dedup, batchOf, _ => true, settings.Threads);
+                    OutputWriter.WriteTemplateSidecars(settings.Output, settings.Group, sources, dedup, batchOf, settings.Metadata ?? settings.Groups?.Metadata, settings.Threads, log);
                     new PipelineState
                     {
                         RunId = sources.RunId,

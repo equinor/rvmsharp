@@ -308,6 +308,7 @@ internal static class Program
     private static int Run(RunOptions options)
     {
         var threads = options.Threads > 0 ? options.Threads : Environment.ProcessorCount;
+        var metadata = Metadata(options);
         var settings = new Pipeline.RunSettings
         {
             Phase = Enum.Parse<Pipeline.RunPhase>(options.Phase, ignoreCase: true),
@@ -315,6 +316,7 @@ internal static class Program
             Optimized = options.Optimized,
             Inputs = options.Inputs.ToList(),
             FacetCatalog = options.FacetCatalog,
+            Metadata = metadata,
             Output = options.Output,
             Group = options.Group,
             MinBatches = options.MinBatches,
@@ -353,7 +355,7 @@ internal static class Program
                 ? null
                 : new Pipeline.GroupSettings
                 {
-                    Metadata = Metadata(options),
+                    Metadata = metadata,
                     TagFilter = !options.NoTagFilter,
                     EvaluateTagProxies = options.EvaluateTagProxies,
                     Envelopes = !options.NoEnvelopes,

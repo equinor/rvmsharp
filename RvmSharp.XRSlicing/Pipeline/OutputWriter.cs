@@ -1,5 +1,6 @@
 namespace RvmSharp.XRSlicing.Pipeline;
 
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
@@ -87,6 +88,598 @@ public static class OutputWriter
             batch => WriteLibrary(Path.Combine(output, Stem(group, batch) + ".obj"), byBatch[batch].Select(t => dedup.Templates[t]))
         );
         return byBatch.Sum(b => b.Count);
+    }
+
+    private static readonly string[] DisplayNameAttributeKeys = ["Tag", "Name"];
+
+    private const string TemplateSidecarHeader =
+        "templateId,disciplines,sampleNames,useCount,"
+        + "scaleMaxX,scaleMaxY,scaleMaxZ,"
+        + "diagRatioMinX,diagRatioMinY,diagRatioMinZ,"
+        + "worldDiagMin,worldDiagMax,"
+        + "scaleP999X,scaleP999Y,scaleP999Z,"
+        + "diagRatioP001X,diagRatioP001Y,diagRatioP001Z,"
+        + "outlierPlacements";
+
+    private struct TemplateScaleStats
+    {
+        public bool HasPlacements;
+        public double ScaleMaxX, ScaleMaxY, ScaleMaxZ;
+        public double DiagRatioMinX, DiagRatioMinY, DiagRatioMinZ;
+        public bool HasDiagRatioX, HasDiagRatioY, HasDiagRatioZ;
+        public double WorldDiagMin, WorldDiagMax;
+        public double ScaleP999X, ScaleP999Y, ScaleP999Z;
+        public double DiagRatioP001X, DiagRatioP001Y, DiagRatioP001Z;
+        public int OutlierPlacements;
+    }
+
+    /// <summary>
+    /// Per-batch sidecar (<c>&lt;group&gt;.batchNNNN.deduplicated.templates.csv</c>) written beside each library OBJ:
+    /// metadata (<c>templateId,disciplines,sampleNames,useCount</c>) plus per-axis placement scale and world-diagonal
+    /// statistics for scale-aware optimisation. Sample names are resolved from <paramref name="metadataFolder"/>
+    /// (<c>&lt;sourceId&gt;.jsonl</c>) when available, keeping memory bounded to a small sample of placements per template.
+    /// </summary>
+    public static void WriteTemplateSidecars(
+        string output,
+        string group,
+        SourceSet sources,
+        DedupResult dedup,
+        int[] batchOf,
+        string? metadataFolder,
+        int threads,
+        Action<string>? log = null
+    )
+    {
+        if (batchOf.Length == 0)
+            return;
+        var maxBatch = batchOf.Max();
+        if (maxBatch < 0)
+            return;
+        var batches = maxBatch + 1;
+        var byBatch = Enumerable.Range(0, batches).Select(_ => new List<int>()).ToArray();
+        for (var t = 0; t < batchOf.Length; t++)
+        {
+            if (batchOf[t] >= 0)
+                byBatch[batchOf[t]].Add(t);
+        }
+        foreach (var list in byBatch)
+            list.Sort((a, b) => (dedup.Templates[a].Vertices.Length, dedup.Templates[a].Id).CompareTo((dedup.Templates[b].Vertices.Length, dedup.Templates[b].Id)));
+
+        const int maxSampleNames = 3;
+        const int maxRefsPerTemplate = 6;
+        const int percentileMinPlacements = 1000; // 0.1% tail has >= 1 placement at N >= 1000
+
+        var templateCount = dedup.Templates.Count;
+        var useCounts = new int[templateCount];
+        var placements = sources.Placements;
+        for (var row = 0; row < placements.Count; row++)
+        {
+            var t = dedup.RowTemplate[row];
+            if ((uint)t < (uint)templateCount)
+                useCounts[t]++;
+        }
+
+        var extents = new Vec3[templateCount];
+        var scaleStats = new TemplateScaleStats[templateCount];
+        var scaleSamples = new Vec3[]?[templateCount];
+        var sampleCursor = new int[templateCount];
+        var percentileTemplates = new List<int>();
+        for (var t = 0; t < templateCount; t++)
+        {
+            extents[t] = dedup.Templates[t].HalfExtents * 2.0;
+            if (t < batchOf.Length && batchOf[t] >= 0 && useCounts[t] >= percentileMinPlacements)
+            {
+                scaleSamples[t] = new Vec3[useCounts[t]];
+                percentileTemplates.Add(t);
+            }
+        }
+
+        var disciplines = new SortedSet<string>?[templateCount];
+        var hasMetadata = !string.IsNullOrEmpty(metadataFolder) && Directory.Exists(metadataFolder);
+        var sampleRefs = hasMetadata ? new List<(string SourceId, string SourceObjectId)>?[templateCount] : null;
+        var intern = new Dictionary<string, string>(StringComparer.Ordinal);
+        string Intern(string s) => intern.TryGetValue(s, out var existing) ? existing : (intern[s] = s);
+
+        Span<Range> scratch = stackalloc Range[CompactCsv.Columns.Length + 1];
+        for (var row = 0; row < placements.Count; row++)
+        {
+            var t = dedup.RowTemplate[row];
+            if ((uint)t >= (uint)templateCount)
+                continue;
+
+            var line = placements.Line(row);
+            var fieldCount = CompactCsv.Split(line, scratch);
+
+            var disc = fieldCount > CompactCsv.Discipline ? CompactCsv.Text(line[scratch[CompactCsv.Discipline]]).Trim() : "";
+            if (disc.Length == 0 && placements.File[row] < placements.FileDisciplines.Count)
+                disc = placements.FileDisciplines[placements.File[row]];
+            if (disc.Length > 0)
+                (disciplines[t] ??= new SortedSet<string>(StringComparer.Ordinal)).Add(Intern(disc));
+
+            if (t < batchOf.Length && batchOf[t] >= 0)
+            {
+                var linear = placements.Matrix[row].Linear * dedup.RowTransform[row].Linear;
+                var sx = linear.Column(0).Length;
+                var sy = linear.Column(1).Length;
+                var sz = linear.Column(2).Length;
+                var ext = extents[t];
+                var wx = sx * ext.X;
+                var wy = sy * ext.Y;
+                var wz = sz * ext.Z;
+                var dw = Math.Sqrt(wx * wx + wy * wy + wz * wz);
+
+                ref var st = ref scaleStats[t];
+                if (!st.HasPlacements)
+                {
+                    st.HasPlacements = true;
+                    st.ScaleMaxX = sx;
+                    st.ScaleMaxY = sy;
+                    st.ScaleMaxZ = sz;
+                    st.WorldDiagMin = dw;
+                    st.WorldDiagMax = dw;
+                    st.DiagRatioMinX = double.PositiveInfinity;
+                    st.DiagRatioMinY = double.PositiveInfinity;
+                    st.DiagRatioMinZ = double.PositiveInfinity;
+                }
+                else
+                {
+                    if (sx > st.ScaleMaxX) st.ScaleMaxX = sx;
+                    if (sy > st.ScaleMaxY) st.ScaleMaxY = sy;
+                    if (sz > st.ScaleMaxZ) st.ScaleMaxZ = sz;
+                    if (dw < st.WorldDiagMin) st.WorldDiagMin = dw;
+                    if (dw > st.WorldDiagMax) st.WorldDiagMax = dw;
+                }
+                if (sx > 0.0)
+                {
+                    var r = dw / sx;
+                    if (!st.HasDiagRatioX || r < st.DiagRatioMinX)
+                    {
+                        st.DiagRatioMinX = r;
+                        st.HasDiagRatioX = true;
+                    }
+                }
+                if (sy > 0.0)
+                {
+                    var r = dw / sy;
+                    if (!st.HasDiagRatioY || r < st.DiagRatioMinY)
+                    {
+                        st.DiagRatioMinY = r;
+                        st.HasDiagRatioY = true;
+                    }
+                }
+                if (sz > 0.0)
+                {
+                    var r = dw / sz;
+                    if (!st.HasDiagRatioZ || r < st.DiagRatioMinZ)
+                    {
+                        st.DiagRatioMinZ = r;
+                        st.HasDiagRatioZ = true;
+                    }
+                }
+                if (scaleSamples[t] is { } samples)
+                    samples[sampleCursor[t]++] = new Vec3(sx, sy, sz);
+            }
+
+            if (sampleRefs != null && t < batchOf.Length && batchOf[t] >= 0)
+            {
+                var refs = sampleRefs[t];
+                if (refs == null || refs.Count < maxRefsPerTemplate)
+                {
+                    var srcId = fieldCount > CompactCsv.SourceId ? CompactCsv.Text(line[scratch[CompactCsv.SourceId]]).Trim() : "";
+                    var srcObjId = fieldCount > CompactCsv.SourceObjectId ? CompactCsv.Text(line[scratch[CompactCsv.SourceObjectId]]).Trim() : "";
+                    if (srcId.Length > 0 && srcObjId.Length > 0)
+                    {
+                        srcId = Intern(srcId);
+                        refs ??= sampleRefs[t] = new List<(string, string)>(maxRefsPerTemplate);
+                        var duplicate = false;
+                        for (var k = 0; k < refs.Count; k++)
+                        {
+                            if (refs[k].SourceId == srcId && refs[k].SourceObjectId == srcObjId)
+                            {
+                                duplicate = true;
+                                break;
+                            }
+                        }
+                        if (!duplicate)
+                            refs.Add((srcId, srcObjId));
+                    }
+                }
+            }
+        }
+
+        for (var t = 0; t < templateCount; t++)
+        {
+            if (scaleStats[t].HasPlacements && scaleSamples[t] == null)
+            {
+                ref var st = ref scaleStats[t];
+                st.ScaleP999X = st.ScaleMaxX;
+                st.ScaleP999Y = st.ScaleMaxY;
+                st.ScaleP999Z = st.ScaleMaxZ;
+                st.DiagRatioP001X = st.DiagRatioMinX;
+                st.DiagRatioP001Y = st.DiagRatioMinY;
+                st.DiagRatioP001Z = st.DiagRatioMinZ;
+            }
+        }
+
+        if (percentileTemplates.Count > 0)
+        {
+            Parallel.ForEach(
+                percentileTemplates,
+                new ParallelOptions { MaxDegreeOfParallelism = threads },
+                t =>
+                {
+                    var samples = scaleSamples[t]!;
+                    var n = samples.Length;
+                    var ext = extents[t];
+                    var kScale = n / 1000;
+                    var buf = new double[n];
+
+                    for (var i = 0; i < n; i++) buf[i] = samples[i].X;
+                    Array.Sort(buf);
+                    var p999X = buf[n - 1 - kScale];
+
+                    for (var i = 0; i < n; i++) buf[i] = samples[i].Y;
+                    Array.Sort(buf);
+                    var p999Y = buf[n - 1 - kScale];
+
+                    for (var i = 0; i < n; i++) buf[i] = samples[i].Z;
+                    Array.Sort(buf);
+                    var p999Z = buf[n - 1 - kScale];
+
+                    var dws = new double[n];
+                    for (var i = 0; i < n; i++)
+                    {
+                        var wx = samples[i].X * ext.X;
+                        var wy = samples[i].Y * ext.Y;
+                        var wz = samples[i].Z * ext.Z;
+                        dws[i] = Math.Sqrt(wx * wx + wy * wy + wz * wz);
+                    }
+
+                    var p001X = double.PositiveInfinity;
+                    var p001Y = double.PositiveInfinity;
+                    var p001Z = double.PositiveInfinity;
+
+                    var m = 0;
+                    for (var i = 0; i < n; i++) if (samples[i].X > 0.0) buf[m++] = dws[i] / samples[i].X;
+                    if (m > 0) { Array.Sort(buf, 0, m); p001X = buf[m / 1000]; }
+
+                    m = 0;
+                    for (var i = 0; i < n; i++) if (samples[i].Y > 0.0) buf[m++] = dws[i] / samples[i].Y;
+                    if (m > 0) { Array.Sort(buf, 0, m); p001Y = buf[m / 1000]; }
+
+                    m = 0;
+                    for (var i = 0; i < n; i++) if (samples[i].Z > 0.0) buf[m++] = dws[i] / samples[i].Z;
+                    if (m > 0) { Array.Sort(buf, 0, m); p001Z = buf[m / 1000]; }
+
+                    var outliers = 0;
+                    for (var i = 0; i < n; i++)
+                    {
+                        var s = samples[i];
+                        var dw = dws[i];
+                        if (s.X > p999X || s.Y > p999Y || s.Z > p999Z
+                            || (s.X > 0.0 && dw / s.X < p001X)
+                            || (s.Y > 0.0 && dw / s.Y < p001Y)
+                            || (s.Z > 0.0 && dw / s.Z < p001Z))
+                        {
+                            outliers++;
+                        }
+                    }
+
+                    scaleStats[t].ScaleP999X = p999X;
+                    scaleStats[t].ScaleP999Y = p999Y;
+                    scaleStats[t].ScaleP999Z = p999Z;
+                    scaleStats[t].DiagRatioP001X = p001X;
+                    scaleStats[t].DiagRatioP001Y = p001Y;
+                    scaleStats[t].DiagRatioP001Z = p001Z;
+                    scaleStats[t].OutlierPlacements = outliers;
+                    scaleSamples[t] = null;
+                }
+            );
+        }
+
+        List<string>?[]? sampleNames = null;
+        if (sampleRefs != null)
+        {
+            var oidsBySource = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+            for (var t = 0; t < templateCount; t++)
+            {
+                var refs = sampleRefs[t];
+                if (refs == null)
+                    continue;
+                foreach (var (srcId, srcObjId) in refs)
+                {
+                    if (!oidsBySource.TryGetValue(srcId, out var set))
+                        oidsBySource[srcId] = set = new HashSet<string>(StringComparer.Ordinal);
+                    set.Add(srcObjId);
+                }
+            }
+
+            var resolvedBySource = new ConcurrentDictionary<string, Dictionary<string, string>>(StringComparer.Ordinal);
+            Parallel.ForEach(
+                oidsBySource,
+                new ParallelOptions { MaxDegreeOfParallelism = threads },
+                kvp =>
+                {
+                    var jsonlPath = Path.Combine(metadataFolder!, kvp.Key + ".jsonl");
+                    if (File.Exists(jsonlPath))
+                        resolvedBySource[kvp.Key] = LookupMetadataDisplayNames(jsonlPath, kvp.Value);
+                }
+            );
+
+            sampleNames = new List<string>?[templateCount];
+            var namedTemplates = 0;
+            for (var t = 0; t < templateCount; t++)
+            {
+                var refs = sampleRefs[t];
+                if (refs == null)
+                    continue;
+                List<string>? names = null;
+                foreach (var (srcId, srcObjId) in refs)
+                {
+                    if (!resolvedBySource.TryGetValue(srcId, out var map) || !map.TryGetValue(srcObjId, out var name) || name.Length == 0)
+                        continue;
+                    names ??= new List<string>(maxSampleNames);
+                    if (!names.Contains(name, StringComparer.Ordinal))
+                    {
+                        names.Add(name);
+                        if (names.Count >= maxSampleNames)
+                            break;
+                    }
+                }
+                if (names is { Count: > 0 })
+                {
+                    sampleNames[t] = names;
+                    namedTemplates++;
+                }
+            }
+            var totalBatched = byBatch.Sum(b => b.Count);
+            log?.Invoke($"  sidecars: {resolvedBySource.Count:N0} metadata source(s), {namedTemplates:N0}/{totalBatched:N0} template(s) with sample names");
+        }
+
+        Parallel.For(
+            0,
+            batches,
+            new ParallelOptions { MaxDegreeOfParallelism = threads },
+            batch => WriteTemplateSidecar(
+                Path.Combine(output, Stem(group, batch) + ".templates.csv"),
+                byBatch[batch],
+                dedup,
+                disciplines,
+                sampleNames,
+                useCounts,
+                scaleStats
+            )
+        );
+    }
+
+    private static void WriteTemplateSidecar(
+        string path,
+        List<int> templateIndices,
+        DedupResult dedup,
+        SortedSet<string>?[] disciplines,
+        List<string>?[]? sampleNames,
+        int[] useCounts,
+        TemplateScaleStats[] scaleStats
+    )
+    {
+        var temporary = path + ".tmp";
+        using (var writer = new StreamWriter(temporary, false, Utf8, 1 << 16) { NewLine = "\n" })
+        {
+            writer.Write(TemplateSidecarHeader + "\n");
+            foreach (var t in templateIndices)
+            {
+                var id = CompactCsv.Quote(dedup.Templates[t].Id);
+                var disc = disciplines[t] is { Count: > 0 } d ? CompactCsv.Quote(string.Join('|', d)) : "";
+                var names = sampleNames?[t] is { Count: > 0 } n ? CompactCsv.Quote(string.Join('|', n)) : "";
+                ref readonly var st = ref scaleStats[t];
+                if (!st.HasPlacements)
+                {
+                    writer.Write($"{id},{disc},{names},{useCounts[t]},,,,,,,,,,,,,,,\n");
+                    continue;
+                }
+                var drMinX = st.HasDiagRatioX ? CompactCsv.Format(st.DiagRatioMinX) : "";
+                var drMinY = st.HasDiagRatioY ? CompactCsv.Format(st.DiagRatioMinY) : "";
+                var drMinZ = st.HasDiagRatioZ ? CompactCsv.Format(st.DiagRatioMinZ) : "";
+                var drP001X = st.HasDiagRatioX ? CompactCsv.Format(st.DiagRatioP001X) : "";
+                var drP001Y = st.HasDiagRatioY ? CompactCsv.Format(st.DiagRatioP001Y) : "";
+                var drP001Z = st.HasDiagRatioZ ? CompactCsv.Format(st.DiagRatioP001Z) : "";
+                writer.Write(
+                    $"{id},{disc},{names},{useCounts[t]},"
+                    + $"{CompactCsv.Format(st.ScaleMaxX)},{CompactCsv.Format(st.ScaleMaxY)},{CompactCsv.Format(st.ScaleMaxZ)},"
+                    + $"{drMinX},{drMinY},{drMinZ},"
+                    + $"{CompactCsv.Format(st.WorldDiagMin)},{CompactCsv.Format(st.WorldDiagMax)},"
+                    + $"{CompactCsv.Format(st.ScaleP999X)},{CompactCsv.Format(st.ScaleP999Y)},{CompactCsv.Format(st.ScaleP999Z)},"
+                    + $"{drP001X},{drP001Y},{drP001Z},{st.OutlierPlacements}\n"
+                );
+            }
+        }
+        File.Move(temporary, path, true);
+    }
+
+    /// <summary>Two-pass bounded-memory lookup of <c>sourceObjectId -&gt; displayName</c> in one <c>0_Metadata</c> jsonl.</summary>
+    internal static Dictionary<string, string> LookupMetadataDisplayNames(string jsonlPath, HashSet<string> wantedObjectIds)
+    {
+        if (wantedObjectIds.Count == 0 || !File.Exists(jsonlPath))
+            return [];
+
+        var oidToNode = new Dictionary<string, long>(StringComparer.Ordinal);
+        using (var reader = new StreamReader(jsonlPath, Utf8, detectEncodingFromByteOrderMarks: true, bufferSize: 1 << 16))
+        {
+            while (reader.ReadLine() is { } line)
+            {
+                if (line.Length == 0 || line.StartsWith("{\"recordType\":\"node\"", StringComparison.Ordinal))
+                    continue;
+                if (line.StartsWith("{\"recordType\":\"object\"", StringComparison.Ordinal))
+                {
+                    var quickOid = ExtractUnescapedQuotedField(line, "\"sourceObjectId\":\"");
+                    if (quickOid != null && !wantedObjectIds.Contains(quickOid))
+                        continue;
+                    if (TryParseObjectRecord(line, out var oid, out var nodeId) && wantedObjectIds.Contains(oid))
+                    {
+                        oidToNode.TryAdd(oid, nodeId);
+                        if (oidToNode.Count == wantedObjectIds.Count)
+                            break;
+                    }
+                    continue;
+                }
+                if (line.Contains("\"object\"", StringComparison.Ordinal)
+                    && TryParseObjectRecord(line, out var fallbackOid, out var fallbackNodeId)
+                    && wantedObjectIds.Contains(fallbackOid))
+                {
+                    oidToNode.TryAdd(fallbackOid, fallbackNodeId);
+                    if (oidToNode.Count == wantedObjectIds.Count)
+                        break;
+                }
+            }
+        }
+
+        if (oidToNode.Count == 0)
+            return [];
+
+        var wantedNodes = new HashSet<long>(oidToNode.Values);
+        var nodeNames = new Dictionary<long, string>(wantedNodes.Count);
+        using (var reader = new StreamReader(jsonlPath, Utf8, detectEncodingFromByteOrderMarks: true, bufferSize: 1 << 16))
+        {
+            while (reader.ReadLine() is { } line)
+            {
+                if (line.Length == 0 || line.StartsWith("{\"recordType\":\"object\"", StringComparison.Ordinal))
+                    continue;
+                if (line.StartsWith("{\"recordType\":\"node\"", StringComparison.Ordinal))
+                {
+                    var quickNid = ExtractLongField(line, "\"nodeId\":");
+                    if (quickNid.HasValue && !wantedNodes.Contains(quickNid.Value))
+                        continue;
+                    if (TryParseNodeDisplayName(line, out var nid, out var displayName) && wantedNodes.Contains(nid))
+                    {
+                        nodeNames.TryAdd(nid, displayName);
+                        if (nodeNames.Count == wantedNodes.Count)
+                            break;
+                    }
+                    continue;
+                }
+                if (line.Contains("\"node\"", StringComparison.Ordinal)
+                    && TryParseNodeDisplayName(line, out var fallbackNid, out var fallbackName)
+                    && wantedNodes.Contains(fallbackNid))
+                {
+                    nodeNames.TryAdd(fallbackNid, fallbackName);
+                    if (nodeNames.Count == wantedNodes.Count)
+                        break;
+                }
+            }
+        }
+
+        var result = new Dictionary<string, string>(oidToNode.Count, StringComparer.Ordinal);
+        foreach (var (oid, nid) in oidToNode)
+        {
+            if (nodeNames.TryGetValue(nid, out var name) && name.Length > 0)
+                result[oid] = name;
+        }
+        return result;
+    }
+
+    private static string? ExtractUnescapedQuotedField(string line, string needle)
+    {
+        var start = line.IndexOf(needle, StringComparison.Ordinal);
+        if (start < 0)
+            return null;
+        start += needle.Length;
+        var end = line.IndexOf('"', start);
+        if (end < 0)
+            return null;
+        var slice = line.AsSpan(start, end - start);
+        return slice.IndexOf('\\') >= 0 ? null : slice.ToString();
+    }
+
+    private static long? ExtractLongField(string line, string needle)
+    {
+        var start = line.IndexOf(needle, StringComparison.Ordinal);
+        if (start < 0)
+            return null;
+        start += needle.Length;
+        while (start < line.Length && line[start] == ' ')
+            start++;
+        var negative = false;
+        if (start < line.Length && line[start] == '-')
+        {
+            negative = true;
+            start++;
+        }
+        long value = 0;
+        var digits = 0;
+        for (var i = start; i < line.Length && char.IsAsciiDigit(line[i]); i++, digits++)
+            value = value * 10 + (line[i] - '0');
+        return digits > 0 ? (negative ? -value : value) : null;
+    }
+
+    private static bool TryParseObjectRecord(string line, out string sourceObjectId, out long nodeId)
+    {
+        sourceObjectId = "";
+        nodeId = 0;
+        try
+        {
+            using var doc = JsonDocument.Parse(line);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object
+                || !root.TryGetProperty("recordType", out var rt)
+                || rt.ValueKind != JsonValueKind.String
+                || rt.GetString() != "object")
+                return false;
+            if (!root.TryGetProperty("sourceObjectId", out var oidEl) || !root.TryGetProperty("nodeId", out var nidEl))
+                return false;
+            sourceObjectId = oidEl.ValueKind == JsonValueKind.String ? (oidEl.GetString() ?? "") : oidEl.ToString();
+            return sourceObjectId.Length > 0 && nidEl.TryGetInt64(out nodeId);
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    private static bool TryParseNodeDisplayName(string line, out long nodeId, out string displayName)
+    {
+        nodeId = 0;
+        displayName = "";
+        try
+        {
+            using var doc = JsonDocument.Parse(line);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object
+                || !root.TryGetProperty("recordType", out var rt)
+                || rt.ValueKind != JsonValueKind.String
+                || rt.GetString() != "node")
+                return false;
+            if (!root.TryGetProperty("nodeId", out var nidEl) || !nidEl.TryGetInt64(out nodeId))
+                return false;
+            displayName = DisplayNameFromNode(root);
+            return true;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    private static string DisplayNameFromNode(JsonElement root)
+    {
+        if (root.TryGetProperty("attributes", out var attrs) && attrs.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var key in DisplayNameAttributeKeys)
+            {
+                if (attrs.TryGetProperty(key, out var val) && val.ValueKind == JsonValueKind.String)
+                {
+                    var cleaned = (val.GetString() ?? "").Trim().TrimStart('/');
+                    if (cleaned.Length > 0)
+                        return cleaned;
+                }
+            }
+        }
+        if (root.TryGetProperty("nodeName", out var nodeName) && nodeName.ValueKind == JsonValueKind.String)
+        {
+            var cleaned = (nodeName.GetString() ?? "").Trim().TrimStart('/');
+            if (cleaned.Length > 0)
+                return cleaned;
+        }
+        return "";
     }
 
     /// <summary>The placement CSV (and manifest) of every batch; a placement goes with its deduplicated template.</summary>
