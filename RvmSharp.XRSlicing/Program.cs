@@ -182,6 +182,12 @@ internal sealed class RunOptions
     [Option("collapse-max-template-uses", Default = 0)]
     public int CollapseMaxTemplateUses { get; init; }
 
+    [Option("collapse-cylinder-max-sides", Default = 0, HelpText = "Cap round (ellipse) deformable prism/pipe canonicals to at most this many sides (0 = no cap).")]
+    public int CollapseCylinderMaxSides { get; init; }
+
+    [Option("collapse-ellipse-ids", Default = false, HelpText = "Give ellipse-mode deformable prism/pipe fits separate canonical IDs (t-deform-cyl-N, t-deform-cyl1-N, t-deform-tube-N).")]
+    public bool CollapseEllipseIds { get; init; }
+
     [Option("fit-cleanup", Default = "raw", HelpText = "raw, or tidy: fit deformable templates on a copy with flat regions re-triangulated.")]
     public string FitCleanup { get; init; } = "raw";
 
@@ -350,6 +356,11 @@ internal static class Program
                     DimensionFraction = options.CollapseDimensionFraction,
                     Classes = options.CollapseClasses.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToHashSet(),
                     MaxTemplateUses = options.CollapseMaxTemplateUses,
+                    Fit = new Deform.FitSettings
+                    {
+                        CylinderMaxSides = options.CollapseCylinderMaxSides,
+                        EllipseCylinderIds = options.CollapseEllipseIds,
+                    },
                 },
             Groups = options.NoProxyGroups
                 ? null

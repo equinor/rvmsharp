@@ -21,6 +21,12 @@ public sealed record FitSettings
 
     /// <summary>Round prisms get smooth normals when their segment angle is below this (degrees).</summary>
     public double SharpAngle { get; init; } = 30.0;
+
+    /// <summary>Cap round (ellipse) prism/pipe canonicals to at most this many sides; 0 = no cap.</summary>
+    public int CylinderMaxSides { get; init; } = 0;
+
+    /// <summary>Give ellipse-mode prism/pipe fits separate canonical IDs (t-deform-cyl-N / cyl1 / tube).</summary>
+    public bool EllipseCylinderIds { get; init; } = false;
 }
 
 /// <summary>The template is not one of the deformable classes; <see cref="Reason"/> says why.</summary>
@@ -99,12 +105,30 @@ public static class DeformableTemplates
             _ => "t-deform-pipe-",
         } + segments;
 
+    public static string CylinderTemplateId(int segments, int caps) =>
+        caps switch
+        {
+            2 => "t-deform-cyl-",
+            1 => "t-deform-cyl1-",
+            _ => "t-deform-tube-",
+        } + segments;
+
     /// <summary>(kind, segments, caps) of a canonical deformable template id, else null.</summary>
     public static (string Kind, int Segments, int Caps)? ParseTemplateId(string templateId)
     {
         if (templateId == CubeTemplateId)
             return ("cube", 4, 2);
-        foreach (var (prefix, caps) in new[] { ("t-deform-prism1-", 1), ("t-deform-prism-", 2), ("t-deform-pipe-", 0) })
+        foreach (
+            var (prefix, caps) in new[]
+            {
+                ("t-deform-prism1-", 1),
+                ("t-deform-prism-", 2),
+                ("t-deform-pipe-", 0),
+                ("t-deform-cyl1-", 1),
+                ("t-deform-cyl-", 2),
+                ("t-deform-tube-", 0),
+            }
+        )
         {
             if (!templateId.StartsWith(prefix, StringComparison.Ordinal))
                 continue;
@@ -960,23 +984,26 @@ public static class DeformableTemplates
             throw new FitRejected("prism-topology");
         var (key, bestLabels) = best.Value;
         var deviation = key.Worst;
-        var candidates = new List<(Affine Frame, double[] Variant, double Error, int Order)>();
+        var candidates = new List<(Affine Frame, double[] Variant, double Error, int Segments, int Order)>();
         if (EllipseVariant(points, bestLabels, n, caps, settings) is { } ellipse)
-            candidates.Add((ellipse.Frame, ellipse.Variant, ellipse.Error, 0));
+            candidates.Add((ellipse.Frame, ellipse.Variant, ellipse.Error, ellipse.Segments, 0));
         if (n <= ProfileMaxSegments && ProfileVariant(points, bestLabels, n, caps) is { } profile)
-            candidates.Add((profile.Frame, profile.Variant, profile.Error, 1));
+            candidates.Add((profile.Frame, profile.Variant, profile.Error, n, 1));
         if (candidates.Count == 0)
             throw new FitRejected("prism-flat");
         // Ellipses unless the profile is clearly better: they give smooth normals to round shapes.
         var chosen = candidates.OrderBy(c => Math.Max(c.Error, tolerance)).ThenBy(c => c.Order).First();
+        var templateId = settings.EllipseCylinderIds && chosen.Variant[31] == ModeEllipse
+            ? CylinderTemplateId(chosen.Segments, caps)
+            : PrismTemplateId(chosen.Segments, caps);
         return new DeformFit(
             "prism",
-            n,
+            chosen.Segments,
             caps,
-            PrismTemplateId(n, caps),
+            templateId,
             chosen.Frame,
             chosen.Variant,
-            VariantId("prism", n, caps, chosen.Variant),
+            VariantId("prism", chosen.Segments, caps, chosen.Variant),
             deviation + chosen.Error,
             false
         );
@@ -1030,7 +1057,7 @@ public static class DeformableTemplates
         return QuadsCost(points, lookup, quads, triangleCount, exact, covered);
     }
 
-    private static (Affine Frame, double[] Variant, double Error)? EllipseVariant(
+    private static (Affine Frame, double[] Variant, double Error, int Segments)? EllipseVariant(
         Vec3[] points,
         int[] labels,
         int n,
@@ -1056,7 +1083,8 @@ public static class DeformableTemplates
             x = bottom.V - z * Vec3.Dot(bottom.V, z);
         var rows = RightHanded(z, x);
         var axes = Rows(Row(rows, 1), Row(rows, 2), Row(rows, 0));
-        var (canonicalLow, canonicalHigh) = CanonicalBounds("prism", n);
+        var targetN = settings.CylinderMaxSides >= 3 && n > settings.CylinderMaxSides ? settings.CylinderMaxSides : n;
+        var (canonicalLow, canonicalHigh) = CanonicalBounds("prism", targetN);
         var frame = Frame(points, axes, canonicalLow, canonicalHigh);
         var variant = new double[VariantFloats];
         void Put(int texel, Vec3 value)
@@ -1071,12 +1099,13 @@ public static class DeformableTemplates
         Put(3, ToLocal(frame, top.C));
         Put(4, ToLocalVector(frame, top.U));
         Put(5, ToLocalVector(frame, top.V));
-        variant[28] = n;
+        variant[28] = targetN;
         variant[29] = caps;
         variant[30] = 360.0 / n < settings.SharpAngle ? 1.0 : 0.0;
         variant[31] = ModeEllipse;
         variant = Quantize(variant);
-        return (frame, variant, ReconstructionError(frame, "prism", n, variant, labels.Select(l => points[l]).ToArray()));
+        // Error is measured against the source n-ring so non-elliptical shapes (flanges, valves) are still rejected.
+        return (frame, variant, ReconstructionError(frame, "prism", n, variant, labels.Select(l => points[l]).ToArray()), targetN);
     }
 
     private static (Affine Frame, double[] Variant, double Error)? ProfileVariant(Vec3[] points, int[] labels, int n, int caps)
