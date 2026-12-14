@@ -53,6 +53,18 @@ internal sealed class AuditProxyOptions
     [Option("proxy-max-size-error", Default = 0.15, HelpText = "Most a stand-in's extent may differ from the template's along an OBB axis; 0 = off.")]
     public double ProxyMaxSizeError { get; init; }
 
+    [Option("proxy-plane-min-fill", Default = 0.0, HelpText = "A level may be one plane only when the template covers at least this share of its OBB face; else the multi-part fit or the template. 0 = off.")]
+    public double ProxyPlaneMinFill { get; init; }
+
+    [Option("proxy-plane-max-gap", Default = 0.0, HelpText = "Refuse a plane or profile-prism stand-in (or a part of a multi-part fit) whose footprint holds an empty disc of radius above this fraction of the template diagonal. 0 = off.")]
+    public double ProxyPlaneMaxGap { get; init; }
+
+    [Option("proxy-prism-min-fill", Default = 0.0, HelpText = "Reject a profile prism stand-in that outgrows the template's bounds or that the template covers less than this share of. 0 = off.")]
+    public double ProxyPrismMinFill { get; init; }
+
+    [Option("proxy-prism-max-gap", Default = 0.0, HelpText = "Gap limit for profile-prism stand-ins only (fraction of the template diagonal). 0 = unset: prisms use --proxy-plane-max-gap.")]
+    public double ProxyPrismMaxGap { get; init; }
+
     [Option("no-proxy-profiles", Default = false, HelpText = "Measure without profile prism stand-ins (boxes, cylinders and the template only).")]
     public bool NoProxyProfiles { get; init; }
 
@@ -201,6 +213,9 @@ internal sealed class RunOptions
     [Option("proxy-solids-budget", Default = 24, HelpText = "Most boxes of the HLOD solids of a template that stays itself at L2, when its L1 fit used its whole budget.")]
     public int ProxySolidsBudget { get; init; }
 
+    [Option("proxy-sheet-solids", Default = false, HelpText = "HLOD solids of a bent sheet-like template (a curved flange bar, a bent plate) follow the bend: a few thin boxes, each oriented to its own piece, instead of boxes aligned to the template's OBB.")]
+    public bool ProxySheetSolids { get; init; }
+
     [Option("proxy-overfill", Default = "1.0,0.5")]
     public string ProxyOverfill { get; init; } = "";
 
@@ -233,6 +248,18 @@ internal sealed class RunOptions
 
     [Option("proxy-max-size-error", Default = 0.15, HelpText = "Most a stand-in's extent may differ from the template's along an OBB axis. 0 = off.")]
     public double ProxyMaxSizeError { get; init; }
+
+    [Option("proxy-plane-min-fill", Default = 0.0, HelpText = "A level may be one plane (a thin box over the OBB face) only when the template covers at least this share of the face; else the finer multi-part fit, else the template. 0 = off.")]
+    public double ProxyPlaneMinFill { get; init; }
+
+    [Option("proxy-plane-max-gap", Default = 0.0, HelpText = "Refuse a plane or profile-prism stand-in (or a part of a multi-part fit) whose footprint holds an empty disc of radius above this fraction of the template diagonal. 0 = off.")]
+    public double ProxyPlaneMaxGap { get; init; }
+
+    [Option("proxy-prism-min-fill", Default = 0.0, HelpText = "Reject a profile prism stand-in whose outline sticks out of the template's bounds, or whose area the template covers less than this share of; the level falls back to what it would be without the prism. 0 = off.")]
+    public double ProxyPrismMinFill { get; init; }
+
+    [Option("proxy-prism-max-gap", Default = 0.0, HelpText = "Gap limit for profile-prism stand-ins only (fraction of the template diagonal), seen along the prism's thinnest extent. 0 = unset: prisms use --proxy-plane-max-gap.")]
+    public double ProxyPrismMaxGap { get; init; }
 
     [Option("no-proxy-profiles", Default = false, HelpText = "Do not use profile prisms (variants of t-deform-prism-N: an outline extruded along an axis) as stand-ins; levels are boxes, cylinders or the template itself.")]
     public bool NoProxyProfiles { get; init; }
@@ -276,6 +303,10 @@ internal static class Program
             MinSilhouette = Numbers(options.ProxyMinSilhouette),
             MaxSizeError = options.ProxyMaxSizeError,
             ProfileStandIns = !options.NoProxyProfiles,
+            PlaneMinFill = options.ProxyPlaneMinFill,
+            PlaneMaxGap = options.ProxyPlaneMaxGap,
+            PrismMinFill = options.ProxyPrismMinFill,
+            PrismMaxGap = options.ProxyPrismMaxGap > 0.0 ? options.ProxyPrismMaxGap : null,
         };
         if (options.NoGates)
             settings = settings.WithoutGates();
@@ -377,6 +408,7 @@ internal static class Program
                 {
                     Budgets = Numbers(options.ProxyBudgets).Select(v => (int)v).ToArray(),
                     SolidsBudget = options.ProxySolidsBudget,
+                    SheetSolids = options.ProxySheetSolids,
                     Overfill = Numbers(options.ProxyOverfill),
                     Resolution = options.ProxyResolution,
                     MinCells = options.ProxyMinCells,
@@ -389,6 +421,10 @@ internal static class Program
                     MinSilhouette = Numbers(options.ProxyMinSilhouette),
                     MaxSizeError = options.ProxyMaxSizeError,
                     ProfileStandIns = !options.NoProxyProfiles,
+                    PlaneMinFill = options.ProxyPlaneMinFill,
+                    PlaneMaxGap = options.ProxyPlaneMaxGap,
+                    PrismMinFill = options.ProxyPrismMinFill,
+                    PrismMaxGap = options.ProxyPrismMaxGap > 0.0 ? options.ProxyPrismMaxGap : null,
                 },
         };
         var started = Stopwatch.StartNew();

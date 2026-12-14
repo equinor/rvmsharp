@@ -110,6 +110,181 @@ public static class ProxyQuality
         }
     }
 
+    /// <summary>Whether one part is a plane: a box thinner than the level's plane fraction of its middle side.</summary>
+    public static bool IsPlanePart(ProxyPart part, int level, ProxySettings settings)
+    {
+        if (part.Kind != ProxyPartKind.Box)
+            return false;
+        double[] sides = [part.Matrix.Linear.Column(0).Length, part.Matrix.Linear.Column(1).Length, part.Matrix.Linear.Column(2).Length];
+        Array.Sort(sides);
+        var fraction = level < settings.PlaneFractions.Length ? settings.PlaneFractions[level] : 0.0;
+        return sides[0] < fraction * sides[1];
+    }
+
+    /// <summary>Whether the level is drawn as one plane (a single box thinner than the level's plane fraction, as <see cref="PartTriangles"/> draws it).</summary>
+    public static bool IsPlane(ProxyPart[] parts, int level, ProxySettings settings)
+    {
+        if (parts.Length != 1 || parts[0].Kind != ProxyPartKind.Box)
+            return false;
+        double[] sides = [parts[0].Matrix.Linear.Column(0).Length, parts[0].Matrix.Linear.Column(1).Length, parts[0].Matrix.Linear.Column(2).Length];
+        Array.Sort(sides);
+        var fraction = level < settings.PlaneFractions.Length ? settings.PlaneFractions[level] : 0.0;
+        return sides[0] < fraction * sides[1];
+    }
+
+    /// <summary>
+    /// How much of the stand-in's footprint the template covers, seen along the OBB's thinnest axis (a 64 x 64 raster
+    /// over the OBB face): template pixels inside the stand-in over the stand-in's pixels. <paramref name="parts"/>
+    /// null = the whole face rectangle (a plane over the OBB).
+    /// </summary>
+    public static double FaceFill(Vec3[] vertices, int[] triangles, Affine obb, ProxyPart[]? parts, int level, ProxySettings settings)
+    {
+        var columns = new[] { obb.Linear.Column(0), obb.Linear.Column(1), obb.Linear.Column(2) };
+        var thin = 0;
+        for (var i = 1; i < 3; i++)
+        {
+            if (columns[i].LengthSquared < columns[thin].LengthSquared)
+                thin = i;
+        }
+        Vec3[]? proxyVertices = null;
+        int[]? proxyTriangles = null;
+        if (parts != null)
+            (proxyVertices, proxyTriangles) = LevelMesh(parts, level, settings);
+        return ProjectedFill(vertices, triangles, obb.Translation, columns[(thin + 1) % 3], columns[(thin + 2) % 3], proxyVertices, proxyTriangles);
+    }
+
+    /// <summary>
+    /// Template pixels inside the stand-in over the stand-in's pixels, on a 64 x 64 grid over the rectangle
+    /// <paramref name="centre"/> +- <paramref name="axisU"/>/2 +- <paramref name="axisV"/>/2 (a one pixel margin keeps
+    /// geometry outside it from marking the grid). No stand-in mesh = the whole rectangle.
+    /// </summary>
+    internal static double ProjectedFill(Vec3[] vertices, int[] triangles, Vec3 centre, Vec3 axisU, Vec3 axisV, Vec3[]? proxyVertices, int[]? proxyTriangles)
+    {
+        const int Grid = 64;
+        const int Size = Grid + 2;
+        double lengthU = axisU.LengthSquared, lengthV = axisV.LengthSquared;
+        if (lengthU < 1.0e-24 || lengthV < 1.0e-24)
+            return 1.0;
+        double[] Along(Vec3[] points, Vec3 axis, double lengthSquared) =>
+            points.Select(p => Vec3.Dot(p - centre, axis) / lengthSquared + 0.5).ToArray();
+        var mask = new byte[Size * Size];
+        Raster(mask, 1, Size, Size, Along(vertices, axisU, lengthU), Along(vertices, axisV, lengthV), triangles, 0.0, 0.0, Grid);
+        if (proxyVertices != null && proxyTriangles != null)
+            Raster(mask, 2, Size, Size, Along(proxyVertices, axisU, lengthU), Along(proxyVertices, axisV, lengthV), proxyTriangles, 0.0, 0.0, Grid);
+        int proxy = 0, both = 0;
+        for (var y = 1; y <= Grid; y++)
+        {
+            for (var x = 1; x <= Grid; x++)
+            {
+                var value = mask[y * Size + x];
+                if (proxyVertices != null && (value & 2) == 0)
+                    continue;
+                proxy++;
+                if ((value & 1) != 0)
+                    both++;
+            }
+        }
+        return proxy > 0 ? both / (double)proxy : 0.0;
+    }
+
+    /// <summary>
+    /// The radius, in template units, of the largest disc inside the rectangle <paramref name="centre"/> +-
+    /// <paramref name="axisU"/>/2 +- <paramref name="axisV"/>/2 that holds no template triangle (64 x 64 raster, distance
+    /// transform of the empty cells; the rectangle's edge and, with a stand-in mesh, everything outside its footprint
+    /// count as filled). Same raster as <see cref="ProjectedFill"/>; no stand-in mesh = the whole rectangle.
+    /// </summary>
+    internal static double ProjectedGap(Vec3[] vertices, int[] triangles, Vec3 centre, Vec3 axisU, Vec3 axisV, Vec3[]? proxyVertices, int[]? proxyTriangles)
+    {
+        const int Grid = 64;
+        const int Size = Grid + 2;
+        double lengthU = axisU.LengthSquared, lengthV = axisV.LengthSquared;
+        if (lengthU < 1.0e-24 || lengthV < 1.0e-24)
+            return 0.0;
+        double[] Along(Vec3[] points, Vec3 axis, double lengthSquared) =>
+            points.Select(p => Vec3.Dot(p - centre, axis) / lengthSquared + 0.5).ToArray();
+        var mask = new byte[Size * Size];
+        Raster(mask, 1, Size, Size, Along(vertices, axisU, lengthU), Along(vertices, axisV, lengthV), triangles, 0.0, 0.0, Grid);
+        if (proxyVertices != null && proxyTriangles != null)
+            Raster(mask, 2, Size, Size, Along(proxyVertices, axisU, lengthU), Along(proxyVertices, axisV, lengthV), proxyTriangles, 0.0, 0.0, Grid);
+        var hasProxy = proxyVertices != null && proxyTriangles != null;
+        bool Empty(int x, int y)
+        {
+            if (x < 1 || y < 1 || x > Grid || y > Grid)
+                return false;
+            var value = mask[y * Size + x];
+            return (value & 1) == 0 && (!hasProxy || (value & 2) != 0);
+        }
+        double pixelU = Math.Sqrt(lengthU) / Grid, pixelV = Math.Sqrt(lengthV) / Grid;
+        // per column: the distance to the nearest filled cell above / below (rows 0 and Grid + 1 are the edge)
+        var column = new double[Size * Size];
+        for (var x = 0; x < Size; x++)
+        {
+            var last = int.MinValue / 2;
+            var near = new int[Size];
+            for (var y = 0; y < Size; y++)
+            {
+                if (!Empty(x, y))
+                    last = y;
+                near[y] = y - last;
+            }
+            last = int.MaxValue / 2;
+            for (var y = Size - 1; y >= 0; y--)
+            {
+                if (!Empty(x, y))
+                    last = y;
+                near[y] = Math.Min(near[y], last - y);
+                column[y * Size + x] = near[y] * pixelV;
+            }
+        }
+        var best = 0.0;
+        for (var y = 1; y <= Grid; y++)
+        {
+            for (var x = 1; x <= Grid; x++)
+            {
+                if (!Empty(x, y))
+                    continue;
+                var d2 = double.MaxValue;
+                for (var other = 0; other < Size; other++)
+                {
+                    var dx = (x - other) * pixelU;
+                    var dy = column[y * Size + other];
+                    d2 = Math.Min(d2, dx * dx + dy * dy);
+                }
+                best = Math.Max(best, d2);
+            }
+        }
+        return Math.Sqrt(best);
+    }
+
+    /// <summary>The largest empty disc of the template over the stand-in's footprint along the OBB's thinnest axis (see <see cref="ProjectedGap"/>); null parts = the whole OBB face.</summary>
+    public static double FaceGap(Vec3[] vertices, int[] triangles, Affine obb, ProxyPart[]? parts, int level, ProxySettings settings)
+    {
+        var columns = new[] { obb.Linear.Column(0), obb.Linear.Column(1), obb.Linear.Column(2) };
+        var thin = 0;
+        for (var i = 1; i < 3; i++)
+        {
+            if (columns[i].LengthSquared < columns[thin].LengthSquared)
+                thin = i;
+        }
+        Vec3[]? proxyVertices = null;
+        int[]? proxyTriangles = null;
+        if (parts != null)
+            (proxyVertices, proxyTriangles) = LevelMesh(parts, level, settings);
+        return ProjectedGap(vertices, triangles, obb.Translation, columns[(thin + 1) % 3], columns[(thin + 2) % 3], proxyVertices, proxyTriangles);
+    }
+
+    /// <summary>The diagonal of the bounding box of the template's triangles.</summary>
+    public static double Diagonal(Vec3[] vertices, int[] triangles)
+    {
+        Vec3 low = new(double.MaxValue, double.MaxValue, double.MaxValue), high = new(double.MinValue, double.MinValue, double.MinValue);
+        foreach (var index in triangles)
+        {
+            low = Vec3.Min(low, vertices[index]);
+            high = Vec3.Max(high, vertices[index]);
+        }
+        return triangles.Length == 0 ? 0.0 : (high - low).Length;
+    }
+
     public static int LevelTriangles(ProxyPart[] parts, int level, int templateTriangles, ProxySettings settings) =>
         parts.Sum(part => PartTriangles(part, level, templateTriangles, settings));
 

@@ -204,7 +204,14 @@ public static class ProxyFitter
     {
         var round = RoundSolid(vertices, triangles, obb, out var tube);
         if (round == null)
+        {
+            if (settings.SheetSolids && plain != null && SheetSolids.Fit(vertices, triangles, obb, plain, settings) is { } sheet)
+            {
+                ProxyGateStats.SheetSolidsTaken(plain.Length, sheet.Length);
+                return sheet;
+            }
             return plain;
+        }
         if (tube || plain == null)
             return [round];
         var cylinder = ProxyQuality.Measure(vertices, triangles, obb, [round], 0, settings);
@@ -284,6 +291,150 @@ public static class ProxyFitter
     }
 
     /// <summary>
+    /// A plane stand-in the template does not fill (<see cref="ProxySettings.PlaneMinFill"/>) or that spans a large
+    /// opening (<see cref="ProxySettings.PlaneMaxGap"/>).
+    /// </summary>
+    private static bool PlaneOpen(Vec3[] vertices, int[] triangles, Affine obb, ProxyPart[] parts, int level, ProxySettings settings) =>
+        (settings.PlaneMinFill > 0.0 && ProxyQuality.IsPlane(parts, level, settings)
+            && ProxyQuality.FaceFill(vertices, triangles, obb, null, level, settings) < settings.PlaneMinFill)
+        || GapTooLarge(vertices, triangles, parts, level, settings);
+
+    /// <summary>
+    /// A plane part (a box thinner than the level's plane fraction: the one plane of a level or a part of a multi-part
+    /// fit) over an empty disc larger than <see cref="ProxySettings.PlaneMaxGap"/> x the template diagonal, seen along
+    /// the part's thin axis over its own face.
+    /// </summary>
+    private static bool GapTooLarge(Vec3[] vertices, int[] triangles, ProxyPart[] parts, int level, ProxySettings settings)
+    {
+        if (settings.PlaneMaxGap <= 0.0)
+            return false;
+        var limit = settings.PlaneMaxGap * ProxyQuality.Diagonal(vertices, triangles);
+        foreach (var part in parts)
+        {
+            if (!ProxyQuality.IsPlanePart(part, level, settings))
+                continue;
+            var columns = new[] { part.Matrix.Linear.Column(0), part.Matrix.Linear.Column(1), part.Matrix.Linear.Column(2) };
+            var thin = 0;
+            for (var i = 1; i < 3; i++)
+            {
+                if (columns[i].LengthSquared < columns[thin].LengthSquared)
+                    thin = i;
+            }
+            if (ProxyQuality.ProjectedGap(vertices, triangles, part.Matrix.Translation, columns[(thin + 1) % 3], columns[(thin + 2) % 3], null, null) > limit)
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// A profile prism that sticks out of the template's local bounds by more than max(0.02 m, 2 % of the diagonal),
+    /// or whose outline the template covers less than <see cref="ProxySettings.PrismMinFill"/> of
+    /// (<see cref="ProxyQuality.ProjectedFill"/> along the extrusion axis).
+    /// </summary>
+    internal static bool PrismTooLoose(Vec3[] vertices, int[] triangles, ShapeFit candidate, double minFill)
+    {
+        Vec3 low = new(double.MaxValue, double.MaxValue, double.MaxValue), high = new(double.MinValue, double.MinValue, double.MinValue);
+        foreach (var index in triangles)
+        {
+            low = Vec3.Min(low, vertices[index]);
+            high = Vec3.Max(high, vertices[index]);
+        }
+        var margin = Math.Max(0.02, 0.02 * (high - low).Length);
+        foreach (var v in candidate.Vertices)
+        {
+            for (var axis = 0; axis < 3; axis++)
+            {
+                if (v[axis] < low[axis] - margin || v[axis] > high[axis] + margin)
+                    return true;
+            }
+        }
+        if (!ProfilePlane(candidate, out var centre, out var uExtent, out var wExtent))
+            return false;
+        var fill = ProxyQuality.ProjectedFill(vertices, triangles, centre, uExtent, wExtent, candidate.Vertices, candidate.Triangles);
+        return fill < minFill;
+    }
+
+    /// <summary>
+    /// A profile prism over an empty disc (inside its outline) larger than <paramref name="maxGap"/> x the template
+    /// diagonal: a prism of the outer outline over an arch opening. Seen along the candidate's thinnest extent, so a
+    /// slab whose outline is the plate edge-on is judged on the plate's face (the extrusion axis when it is thinnest).
+    /// </summary>
+    internal static bool PrismGapTooLarge(Vec3[] vertices, int[] triangles, ShapeFit candidate, double maxGap) =>
+        PrismGap(vertices, triangles, candidate) > maxGap * ProxyQuality.Diagonal(vertices, triangles);
+
+    /// <summary>The largest empty disc radius (metres) <see cref="PrismGapTooLarge"/> compares with its limit; 0 for a degenerate frame.</summary>
+    internal static double PrismGap(Vec3[] vertices, int[] triangles, ShapeFit candidate) =>
+        ProfilePlane(candidate, out var centre, out var uExtent, out var wExtent, thinnestAxis: true)
+            ? ProxyQuality.ProjectedGap(vertices, triangles, centre, uExtent, wExtent, candidate.Vertices, candidate.Triangles)
+            : 0.0;
+
+    /// <summary>
+    /// The profile plane of a prism candidate: the variant's first two frame columns, over the outline's extent in them.
+    /// With <paramref name="thinnestAxis"/> the plane is perpendicular to the smallest of the extents along u, w and
+    /// n = u x w instead (ties keep n, the extrusion axis).
+    /// </summary>
+    private static bool ProfilePlane(ShapeFit candidate, out Vec3 centre, out Vec3 uExtent, out Vec3 wExtent, bool thinnestAxis = false)
+    {
+        centre = uExtent = wExtent = default;
+        var frame = candidate.Variant!.Frame.Linear;
+        Vec3 u = frame.Column(0), w = frame.Column(1);
+        if (u.Length < 1.0e-12 || w.Length < 1.0e-12)
+            return false;
+        u /= u.Length;
+        w /= w.Length;
+        if (thinnestAxis)
+        {
+            var n = Vec3.Cross(u, w);
+            if (n.Length < 1.0e-12)
+                return false;
+            n /= n.Length;
+            double Extent(Vec3 axis)
+            {
+                double low = double.MaxValue, high = double.MinValue;
+                foreach (var v in candidate.Vertices)
+                {
+                    var d = Vec3.Dot(v, axis);
+                    low = Math.Min(low, d);
+                    high = Math.Max(high, d);
+                }
+                return high - low;
+            }
+            double eu = Extent(u), ew = Extent(w), en = Extent(n);
+            if (eu < en - 1.0e-9 && eu <= ew)
+                (u, w) = (w, n);
+            else if (ew < en - 1.0e-9)
+                (u, w) = (u, n);
+        }
+        double lowU = double.MaxValue, highU = double.MinValue, lowW = double.MaxValue, highW = double.MinValue;
+        foreach (var v in candidate.Vertices)
+        {
+            double a = Vec3.Dot(v, u), b = Vec3.Dot(v, w);
+            lowU = Math.Min(lowU, a);
+            highU = Math.Max(highU, a);
+            lowW = Math.Min(lowW, b);
+            highW = Math.Max(highW, b);
+        }
+        centre = u * (0.5 * (lowU + highU)) + w * (0.5 * (lowW + highW));
+        uExtent = u * (highU - lowU);
+        wExtent = w * (highW - lowW);
+        return true;
+    }
+
+    /// <summary>
+    /// Whether a level may take the finer level's stand-in as its own: the finer level has one (is not the template)
+    /// and it passes the plane tests the level's own candidates get. A refused copy is counted.
+    /// </summary>
+    internal static bool FinerStandInCopyable(Vec3[] vertices, int[] triangles, Affine obb, ProxyPart[][] levels, int level, ProxySettings settings)
+    {
+        if (levels[level - 1].Any(part => part.Kind == ProxyPartKind.Self))
+            return false;
+        if (!PlaneOpen(vertices, triangles, obb, levels[level - 1], level, settings))
+            return true;
+        ProxyGateStats.CopyRefused(level);
+        return false;
+    }
+
+    /// <summary>
     /// One profile prism (an outline extruded along an OBB axis, a variant of <c>t-deform-prism-N</c>) takes a
     /// level when it passes the level's gates and draws at least <see cref="ProxySettings.ProfileMinSaving"/>
     /// fewer triangles than what the level has: a few boxes, or the template itself.
@@ -320,6 +471,16 @@ public static class ProxyFitter
                 quality[i] ??= ProxyQuality.MeasureMesh(vertices, triangles, obb, candidate.Vertices, candidate.Triangles, candidate.TriangleCount, settings);
                 if (!quality[i]!.Value.Passes(level, settings))
                     continue;
+                if (settings.PrismMinFill > 0.0 && PrismTooLoose(vertices, triangles, candidate, settings.PrismMinFill))
+                {
+                    ProxyGateStats.PrismRejected();
+                    continue;
+                }
+                if (settings.PrismGapLimit > 0.0 && PrismGapTooLarge(vertices, triangles, candidate, settings.PrismGapLimit))
+                {
+                    ProxyGateStats.PrismGapRejected();
+                    continue;
+                }
                 var (error, errorMax) = ShapeFits.TwoSidedError(vertices, triangles, candidate);
                 levels[level] = [new ProxyPart(ProxyPartKind.Deform, candidate.Variant!.Frame) { Variant = candidate.Variant }];
                 errors[level] = error;
@@ -330,7 +491,7 @@ public static class ProxyFitter
         for (var level = Math.Max(selfLevels, 1); level < FittedLevels; level++)
         {
             // a coarser level never draws more than the finer one's stand-in
-            if (levels[level - 1].All(part => part.Kind != ProxyPartKind.Self) && Drawn(level) > Drawn(level - 1))
+            if (Drawn(level) > Drawn(level - 1) && FinerStandInCopyable(vertices, triangles, obb, levels, level, settings))
             {
                 levels[level] = levels[level - 1];
                 errors[level] = errors[level - 1];
@@ -364,12 +525,34 @@ public static class ProxyFitter
         for (var level = selfLevels; level < FittedLevels; level++)
         {
             var chosen = -1;
+            var planeRefused = false;
             for (var candidate = level; candidate < FittedLevels && chosen < 0; candidate++)
             {
                 if (candidate > level && fitted[candidate].SequenceEqual(fitted[candidate - 1]))
                     continue;
-                if (ProxyQuality.Measure(vertices, triangles, obb, fitted[candidate], level, settings).Passes(level, settings))
+                if (!ProxyQuality.Measure(vertices, triangles, obb, fitted[candidate], level, settings).Passes(level, settings))
+                    continue;
+                if (PlaneOpen(vertices, triangles, obb, fitted[candidate], level, settings))
+                {
+                    planeRefused = true;
+                    continue;
+                }
+                chosen = candidate;
+            }
+            if (planeRefused)
+            {
+                ProxyGateStats.PlaneRefused(level);
+                // a finer multi-part fit that passes the gates and keeps the openings
+                for (var candidate = level - 1; candidate >= selfLevels && chosen < 0; candidate--)
+                {
+                    if (ProxyQuality.IsPlane(fitted[candidate], level, settings)
+                        || !ProxyQuality.Measure(vertices, triangles, obb, fitted[candidate], level, settings).Passes(level, settings)
+                        || ProxyQuality.FaceFill(vertices, triangles, obb, fitted[candidate], level, settings) < settings.PlaneMinFill
+                        || GapTooLarge(vertices, triangles, fitted[candidate], level, settings))
+                        continue;
                     chosen = candidate;
+                    ProxyGateStats.PlaneReplaced(level);
+                }
             }
             if (chosen >= 0)
             {
@@ -377,7 +560,7 @@ public static class ProxyFitter
                 errors[level] = fittedErrors[chosen];
                 errorsMax[level] = fittedErrorsMax[chosen];
             }
-            else if (level > 0 && levels[level - 1].All(part => part.Kind != ProxyPartKind.Self))
+            else if (level > 0 && FinerStandInCopyable(vertices, triangles, obb, levels, level, settings))
             {
                 // the finer level's stand-in passed stricter limits: better than going back to the template
                 levels[level] = levels[level - 1];

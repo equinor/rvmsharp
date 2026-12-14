@@ -81,13 +81,16 @@ public static class ProxyStage
         }
 
         var ladders = new ProxyLadder[jobs.Count];
+        ProxyGateStats.Reset();
         // heavy templates first, so no single slow fit is left for the end
         var order = Enumerable.Range(0, jobs.Count).OrderByDescending(i => jobs[i].Weight).ToArray();
+        var gcStart = GcSnapshot.Take();
         Parallel.ForEach(
             Partitioner.Create(order, loadBalance: true),
             new ParallelOptions { MaxDegreeOfParallelism = threads },
             i => ladders[i] = jobs[i].Fit()
         );
+        log($"  ProxyLOD fits: {jobs.Count:N0} in {timer.Elapsed.TotalSeconds:F1}s since stage start; {GcSnapshot.Take().Since(gcStart)}");
         var result = new ProxyResult();
         for (var i = 0; i < jobs.Count; i++)
             result.Ladders.Add((jobs[i].TemplateId, jobs[i].VariantId, ladders[i]));
@@ -104,6 +107,9 @@ public static class ProxyStage
         var profiles = deformParts.Select(part => part.Variant!.VariantId).Distinct(StringComparer.Ordinal).Count();
         result.Report = $"ProxyLOD: {jobs.Count:N0} shape(s) in {timer.Elapsed.TotalSeconds:F1}s; " + string.Join(", ", levels)
             + (settings.ProfileStandIns ? $"; {profiles:N0} profile prism variant(s)" : "");
+        var gates = ProxyGateStats.Summary(settings);
+        if (gates.Length > 0)
+            result.Report += "; " + gates;
         log("  " + result.Report);
         return result;
     }

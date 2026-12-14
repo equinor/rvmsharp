@@ -159,6 +159,7 @@ public static partial class GroupStage
         var tags = settings.Metadata != null && (settings.TagFilter || settings.EvaluateTagProxies || settings.Envelopes) ? TagIndex.Read(settings.Metadata, sources, threads, log) : null;
 
         // 1. keys per row: the primitive it was split from, and its tag
+        var phase = Stopwatch.StartNew();
         var beamKeys = new Dictionary<(int File, string Source), List<(int Row, string Id)>>();
         var tagKeys = new Dictionary<(int File, int Tag), List<(int Row, string Id)>>();
         Span<Range> scratch = stackalloc Range[CompactCsv.Columns.Length + 1];
@@ -193,15 +194,29 @@ public static partial class GroupStage
                 Add(tagKeys, (placements.File[row], tag), (row, id));
         }
 
+        log($"  group key pass: {phase.Elapsed.TotalSeconds:F1}s ({placements.Count:N0} rows, {beamKeys.Count:N0} split primitives, {tagKeys.Count:N0} tag cells)");
+
         // 2. split primitives: one stand-in per primitive
         var options = new ParallelOptions { MaxDegreeOfParallelism = threads };
+        phase.Restart();
         var beamGroups = beamKeys.Where(g => g.Value.Count >= 2).OrderBy(g => g.Value[0].Id, StringComparer.Ordinal).ToArray();
         var fitted = new (ProxyGroup? Group, long[] Before, long[] After)[beamGroups.Length];
+        var fitTicks = new long[beamGroups.Length];
+        var fitTriangles = new int[beamGroups.Length];
+        var gcStart = GcSnapshot.Take();
+        var forWatch = Stopwatch.StartNew();
         Parallel.For(0, beamGroups.Length, options, i =>
         {
+            var start = Stopwatch.GetTimestamp();
             var members = beamGroups[i].Value.Select(m => context.Resolve(m.Row, m.Id)).ToArray();
             fitted[i] = FitGroup(context, members);
+            fitTicks[i] = Stopwatch.GetTimestamp() - start;
+            fitTriangles[i] = LastGroupTriangles;
         });
+        var forWall = forWatch.Elapsed.TotalSeconds;
+        LogFitStats(log, beamGroups.Select(g => g.Value.Count).ToArray(), fitTriangles, fitTicks, forWall, beamGroups.Select(g => g.Value[0].Id).ToArray());
+        log($"  group fits: group+sort+stats overhead {phase.Elapsed.TotalSeconds - forWall:F1}s, Parallel.For {forWall:F1}s; {GcSnapshot.Take().Since(gcStart)}");
+        phase.Restart();
         var beamBefore = new long[ProxyFitter.FittedLevels];
         var beamAfter = new long[ProxyFitter.FittedLevels];
         var beamActive = new int[ProxyFitter.FittedLevels];
@@ -216,6 +231,7 @@ public static partial class GroupStage
             if (group != null)
                 result.Groups.Add(group);
         }
+        log($"  group merge: {phase.Elapsed.TotalSeconds:F1}s");
         if (settings.Beams)
         {
             log(
@@ -533,6 +549,37 @@ public static partial class GroupStage
         list.Add(value);
     }
 
+    /// <summary>Triangles of the group <see cref="FitGroup"/> last handled on this thread (instrumentation only).</summary>
+    [ThreadStatic]
+    private static int LastGroupTriangles;
+
+    private static void LogFitStats(Action<string> log, int[] members, int[] groupTriangles, long[] ticks, double wallSeconds, string[] ids)
+    {
+        var n = ticks.Length;
+        if (n == 0)
+            return;
+        var toMs = 1000.0 / Stopwatch.Frequency;
+        var threadSeconds = ticks.Sum() / (double)Stopwatch.Frequency;
+        var sorted = (long[])ticks.Clone();
+        Array.Sort(sorted);
+        var limits = new[] { 24, 100, 1000, 10000, int.MaxValue };
+        var names = new[] { "<=24", "<=100", "<=1k", "<=10k", ">10k" };
+        var count = new long[limits.Length];
+        var sum = new long[limits.Length];
+        for (var i = 0; i < n; i++)
+        {
+            var b = 0;
+            while (groupTriangles[i] > limits[b])
+                b++;
+            count[b]++;
+            sum[b] += ticks[i];
+        }
+        log($"  group fits: {n:N0} group(s), {threadSeconds:F0} thread-s in {wallSeconds:F1}s wall ({threadSeconds / Math.Max(wallSeconds, 1e-9):F1}x), median {sorted[n / 2] * toMs:F2} ms");
+        log("  group fit mean ms by triangles: " + string.Join(", ", names.Select((name, b) => $"{name} {(count[b] > 0 ? sum[b] * toMs / count[b] : 0):F2} (n={count[b]:N0})")));
+        var top = Enumerable.Range(0, n).OrderByDescending(i => ticks[i]).Take(10).Select(i => $"{ticks[i] * toMs:F0} ms/{groupTriangles[i]:N0} tri/{members[i]:N0} members ({ids[i]})");
+        log("  group fits slowest: " + string.Join("; ", top));
+    }
+
     /// <summary>
     /// One ladder for the members together. A level is used where the fit passed its gates and draws fewer
     /// triangles than the members' own stand-ins. Before/After: triangles per level without and with it.
@@ -552,6 +599,7 @@ public static partial class GroupStage
             vertices.AddRange(mesh.Vertices.Select(member.World.Apply));
             triangles.AddRange(mesh.Triangles.Select(index => offset + index));
         }
+        LastGroupTriangles = triangles.Count / 3;
         if (triangles.Count == 0 || triangles.Count / 3 > context.Settings.MaxGroupTriangles)
             return (null, before, after);
         // fitted around the group's centre, so world coordinates cost no precision

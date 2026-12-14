@@ -13,6 +13,12 @@ public sealed record ProxySettings
     /// </summary>
     public int SolidsBudget { get; init; } = 24;
 
+    /// <summary>
+    /// The HLOD solids of a bent sheet-like template (a curved flange bar, a bent plate) are a few thin boxes, each
+    /// oriented to its own piece of the sheet (<see cref="SheetSolids"/>), instead of boxes aligned to the OBB.
+    /// </summary>
+    public bool SheetSolids { get; init; }
+
     /// <summary>Weight of the empty cells a part adds, at L1 and L2.</summary>
     public double[] Overfill { get; init; } = [1.0, 0.5];
 
@@ -112,7 +118,8 @@ public sealed record ProxySettings
     public double ScaledLength(Geometry.Vec3 vector) =>
         new Geometry.Vec3(vector.X * PlacementScale[0], vector.Y * PlacementScale[1], vector.Z * PlacementScale[2]).Length;
 
-    public bool HasGates => MaxCostRatio > 0.0 || MaxSizeError > 0.0 || MinSilhouette.Any(value => value > 0.0);
+    public bool HasGates => MaxCostRatio > 0.0 || MaxSizeError > 0.0 || MinSilhouette.Any(value => value > 0.0)
+        || PlaneMinFill > 0.0 || PlaneMaxGap > 0.0 || PrismMinFill > 0.0 || PrismMaxGap > 0.0;
 
     /// <summary>
     /// A level may be drawn as one profile prism (an outline extruded along an OBB axis, a variant of the
@@ -123,8 +130,37 @@ public sealed record ProxySettings
     /// <summary>The share of a level's triangles a profile prism must save to take the level.</summary>
     public double ProfileMinSaving { get; init; } = 0.1;
 
+    /// <summary>
+    /// A level may be drawn as one plane (a single thin box over the OBB face) only when the template covers at least
+    /// this share of the face (64 x 64 raster along the thin axis); otherwise the multi-part fit or the template is
+    /// used. 0 = off.
+    /// </summary>
+    public double PlaneMinFill { get; init; }
+
+    /// <summary>
+    /// A plane (or a part of a multi-part fit) is refused when the largest empty disc the template leaves inside its
+    /// footprint (64 x 64 raster) has a radius above this fraction of the template's bounding-box diagonal, however
+    /// small the opening is as a share of the area. 0 = off.
+    /// </summary>
+    public double PlaneMaxGap { get; init; }
+
+    /// <summary>
+    /// The gap limit of profile prisms, same unit as <see cref="PlaneMaxGap"/>. Null (or 0) = unset: prisms use
+    /// <see cref="PlaneMaxGap"/>. Plane gates ignore it.
+    /// </summary>
+    public double? PrismMaxGap { get; init; }
+
+    /// <summary>The prism gap limit in effect: <see cref="PrismMaxGap"/> when set, else <see cref="PlaneMaxGap"/>. 0 = off.</summary>
+    public double PrismGapLimit => PrismMaxGap is > 0.0 ? PrismMaxGap.Value : PlaneMaxGap;
+
+    /// <summary>
+    /// A profile prism stand-in is rejected when its outline sticks out of the template's local bounds by more than
+    /// max(0.02 m, 2 % of the diagonal), or when the template covers less than this share of the outline's area. 0 = off.
+    /// </summary>
+    public double PrismMinFill { get; init; }
+
     /// <summary>The fit of <c>proxy_lod.py</c>: every level is the fitted stand-in, whatever it costs.</summary>
-    public ProxySettings WithoutGates() => this with { MaxCostRatio = 0.0, MaxSizeError = 0.0, MinSilhouette = [0.0, 0.0, 0.0], MaxAdded = 0.0 };
+    public ProxySettings WithoutGates() => this with { MaxCostRatio = 0.0, MaxSizeError = 0.0, MinSilhouette = [0.0, 0.0, 0.0], MaxAdded = 0.0, PlaneMinFill = 0.0, PlaneMaxGap = 0.0, PrismMaxGap = null, PrismMinFill = 0.0 };
 
     public void Validate()
     {
@@ -138,5 +174,11 @@ public sealed record ProxySettings
             throw new ArgumentException("min silhouette takes three values in 0..1 (L1, L2, L3)");
         if (MaxCostRatio < 0.0 || MaxSizeError < 0.0)
             throw new ArgumentException("max cost ratio and max size error must not be negative");
+        if (PlaneMinFill is < 0.0 or > 1.0 || PrismMinFill is < 0.0 or > 1.0)
+            throw new ArgumentException("plane and prism min fill take a value in 0..1");
+        if (PlaneMaxGap is < 0.0 or > 1.0)
+            throw new ArgumentException("plane max gap takes a value in 0..1");
+        if (PrismMaxGap is < 0.0 or > 1.0)
+            throw new ArgumentException("prism max gap takes a value in 0..1");
     }
 }

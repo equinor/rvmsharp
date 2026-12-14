@@ -1,12 +1,14 @@
 namespace RvmSharp.Exe;
 
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Numerics;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
@@ -97,7 +99,7 @@ internal static class NativeFacetCatalog
         Parallel.For(
             0,
             filenames.Length,
-            new ParallelOptions { MaxDegreeOfParallelism = parallelism },
+            new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount) },
             index =>
             {
                 sources[index] = ReadSource(index, ordered[index].Rvm, primitives == null ? null : ordered[index].Txt);
@@ -151,11 +153,23 @@ internal static class NativeFacetCatalog
         var meshes = new RvmMesh[classes.Count];
         var outcomes = new PrimitiveOutcome[classes.Count];
         // Tessellation and fitting are CPU-bound with little memory per template, so they use every
-        // logical core; reading stays at half, as its memory grows with the sources in flight.
+        // logical core.
         var cpuParallelism = Math.Max(1, Environment.ProcessorCount);
-        Parallel.For(
-            0,
-            classes.Count,
+        // Fit cost varies by orders of magnitude between templates, so hand them out one at a time,
+        // largest first, so no big template starts last. Results land in per-template slots.
+        var cost = new int[classes.Count];
+        for (var template = 0; template < cost.Length; template++)
+        {
+            var representative = classes[template].Representative;
+            var vertices = 0;
+            foreach (var polygon in sources[representative.Source].Groups[representative.Ordinal].Polygons)
+                foreach (var contour in polygon.Contours)
+                    vertices += contour.Vertices.Length;
+            cost[template] = vertices;
+        }
+        var fitOrder = Enumerable.Range(0, classes.Count).OrderByDescending(template => cost[template]).ToArray();
+        Parallel.ForEach(
+            Partitioner.Create(fitOrder, loadBalance: true),
             new ParallelOptions { MaxDegreeOfParallelism = cpuParallelism },
             template =>
             {
@@ -436,21 +450,12 @@ internal static class NativeFacetCatalog
             index.Write(data.BaseStream.Position);
             index.Write(mesh.Vertices.Length);
             index.Write(mesh.Triangles.Length);
-            foreach (var vertex in mesh.Vertices)
-                Write(data, vertex);
-            foreach (var normal in mesh.Normals)
-                Write(data, normal);
-            foreach (var triangle in mesh.Triangles)
-                data.Write(triangle);
+            // Same little-endian bytes as writing X, Y, Z (and each index) one by one.
+            data.Write(MemoryMarshal.AsBytes(mesh.Vertices.AsSpan()));
+            data.Write(MemoryMarshal.AsBytes(mesh.Normals.AsSpan()));
+            data.Write(MemoryMarshal.AsBytes(mesh.Triangles.AsSpan()));
         }
         return keys;
-    }
-
-    private static void Write(BinaryWriter writer, Vector3 value)
-    {
-        writer.Write(value.X);
-        writer.Write(value.Y);
-        writer.Write(value.Z);
     }
 
     private static void WriteSlice(string path, (int Template, Linear3 Linear, Vector3d Center)[] slice)
