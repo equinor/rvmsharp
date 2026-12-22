@@ -6,6 +6,8 @@ using ProtoBuf;
 using Tessellation;
 
 // Reveal GLTF model
+// The protobuf contracts are only for the disposable DevPrimitiveCache. Breaking changes are fine:
+// regenerate old cache files rather than preserving backward compatibility.
 [ProtoContract(ImplicitFields = ImplicitFields.AllPublic, SkipConstructor = true)]
 public sealed record Box(Matrix4x4 InstanceMatrix, uint TreeIndex, Color Color, BoundingBox AxisAlignedBoundingBox)
     : APrimitive(TreeIndex, Color, AxisAlignedBoundingBox, 0, null);
