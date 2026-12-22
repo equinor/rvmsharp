@@ -5,6 +5,7 @@ using System.Numerics;
 using System.Runtime.CompilerServices;
 using CadRevealComposer.Utils;
 using Commons.Utils;
+using RvmSharp.Operations;
 using RvmSharp.Primitives;
 
 public static class RvmFacetGroupMatcher
@@ -50,13 +51,17 @@ public static class RvmFacetGroupMatcher
         // Calculate bounds for new bounding box
         var minBounds = new Vector3(float.MaxValue);
         var maxBounds = new Vector3(float.MinValue);
-        foreach (
-            var v in facetGroup.Polygons.SelectMany(p => p.Contours).SelectMany(c => c.Vertices).Select(vn => vn.Vertex)
-        )
+        foreach (var polygon in facetGroup.Polygons)
         {
-            var vt = Vector3.Transform(v, originalMatrix);
-            minBounds = Vector3.Min(vt, minBounds);
-            maxBounds = Vector3.Max(vt, maxBounds);
+            foreach (var contour in polygon.Contours)
+            {
+                foreach (var vertex in contour.Positions)
+                {
+                    var vt = Vector3.Transform(vertex, originalMatrix);
+                    minBounds = Vector3.Min(vt, minBounds);
+                    maxBounds = Vector3.Max(vt, maxBounds);
+                }
+            }
         }
 
         var extents = (maxBounds - minBounds) / 2;
@@ -75,34 +80,8 @@ public static class RvmFacetGroupMatcher
             finalMatrix = originalMatrix * centerOffsetMatrix;
         }
 
-        // Transforming mesh normals requires some extra calculations.
-        // https://web.archive.org/web/20210628111622/https://paroj.github.io/gltut/Illumination/Tut09%20Normal%20Transformation.html
-        if (!Matrix4x4.Invert(finalMatrix, out var matrixInverted))
-            throw new ArgumentException($"Could not invert matrix {finalMatrix}");
-        var matrixInvertedTransposed = Matrix4x4.Transpose(matrixInverted);
-
-        var polygons = facetGroup
-            .Polygons.Select(p =>
-                p with
-                {
-                    Contours = p
-                        .Contours.Select(c => new RvmFacetGroup.RvmContour(
-                            c.Vertices.Select(vn =>
-                                    (
-                                        Vector3.Transform(vn.Vertex, finalMatrix),
-                                        Vector3.TransformNormal(vn.Normal, matrixInvertedTransposed)
-                                    )
-                                )
-                                .ToArray()
-                        ))
-                        .ToArray(),
-                }
-            )
-            .ToArray();
-
-        return facetGroup with
+        return facetGroup.TransformVertexData(finalMatrix, normalizeNormals: false) with
         {
-            Polygons = polygons,
             BoundingBoxLocal = new RvmBoundingBox(minBounds, maxBounds),
             Matrix = Matrix4x4.Identity,
         };
@@ -119,7 +98,7 @@ public static class RvmFacetGroupMatcher
                     templateIndex++,
                     t.Count(),
                     t.First().FacetGroup.Polygons.Count(),
-                    t.First().FacetGroup.Polygons.Sum(p => p.Contours.Sum(c => c.Vertices.Count()))
+                    t.First().FacetGroup.Polygons.Sum(p => p.Contours.Sum(c => c.VertexCount))
                 )
         );
 
@@ -168,7 +147,7 @@ public static class RvmFacetGroupMatcher
         var instanceGroups = resultsWithTemplate
             .GroupBy(r => r.Template)
             .OrderByDescending(g =>
-                g.Count() * g.First().FacetGroup.Polygons.Sum(p => p.Contours.Sum(c => c.Vertices.Count()))
+                g.Count() * g.First().FacetGroup.Polygons.Sum(p => p.Contours.Sum(c => c.VertexCount))
             )
             .ToArray();
 
@@ -283,7 +262,7 @@ public static class RvmFacetGroupMatcher
                 }
             }
 
-            var vertexCount = facetGroups.First().Polygons.Sum(x => x.Contours.Sum(y => y.Vertices.Count));
+            var vertexCount = facetGroups.First().Polygons.Sum(x => x.Contours.Sum(y => y.VertexCount));
 
             logObject.AddFacetGroupMatchingResult(
                 instancedCount,
@@ -369,7 +348,7 @@ public static class RvmFacetGroupMatcher
             if (matchingTimer.Elapsed > target)
             {
                 var groupKey = CalculateKey(facetGroup);
-                var vertexCount = facetGroups.First().Polygons.Sum(x => x.Contours.Sum(y => y.Vertices.Count));
+                var vertexCount = facetGroups.First().Polygons.Sum(x => x.Contours.Sum(y => y.VertexCount));
                 Console.WriteLine(
                     $"Grouping with {vertexCount} vertices taking a long time. More than {(int)target.TotalMinutes} minutes. Group key is: {groupKey}"
                 );
@@ -480,11 +459,11 @@ public static class RvmFacetGroupMatcher
             && facetGroup.Polygons[2].Contours.Count == 1
             && facetGroup.Polygons[3].Contours.Count == 1
             && facetGroup.Polygons[4].Contours.Count == 1
-            && facetGroup.Polygons[0].Contours[0].Vertices.Count == 3
-            && facetGroup.Polygons[1].Contours[0].Vertices.Count == 3
-            && facetGroup.Polygons[2].Contours[0].Vertices.Count == 4
-            && facetGroup.Polygons[3].Contours[0].Vertices.Count == 4
-            && facetGroup.Polygons[4].Contours[0].Vertices.Count == 4;
+            && facetGroup.Polygons[0].Contours[0].VertexCount == 3
+            && facetGroup.Polygons[1].Contours[0].VertexCount == 3
+            && facetGroup.Polygons[2].Contours[0].VertexCount == 4
+            && facetGroup.Polygons[3].Contours[0].VertexCount == 4
+            && facetGroup.Polygons[4].Contours[0].VertexCount == 4;
     }
 
     /// <summary>
@@ -493,10 +472,10 @@ public static class RvmFacetGroupMatcher
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static float GetFirstAngleForSpecialCaseVolumeTriangleInDegrees(RvmFacetGroup facetGroup)
     {
-        var triangle = facetGroup.Polygons[0].Contours[0];
-        var v1 = triangle.Vertices[0].Vertex;
-        var v2 = triangle.Vertices[1].Vertex;
-        var v3 = triangle.Vertices[2].Vertex;
+        var triangle = facetGroup.Polygons[0].Contours[0].Positions;
+        var v1 = triangle[0];
+        var v2 = triangle[1];
+        var v3 = triangle[2];
 
         var v12 = v1 - v2;
         var v13 = v1 - v3;
@@ -527,7 +506,7 @@ public static class RvmFacetGroupMatcher
                 key = key * hashMultiplier + contours.Count;
                 for (var j = 0; j < contours.Count; j++)
                 {
-                    key = key * hashMultiplier + contours[j].Vertices.Count;
+                    key = key * hashMultiplier + contours[j].VertexCount;
                 }
             }
 
@@ -572,13 +551,13 @@ public static class RvmFacetGroupMatcher
 
             for (var j = 0; j < aPolygon.Contours.Count; j++)
             {
-                var aContour = aPolygon.Contours[j];
-                var bContour = bPolygon.Contours[j];
+                var aPositions = aPolygon.Contours[j].Positions;
+                var bPositions = bPolygon.Contours[j].Positions;
 
-                for (var k = 0; k < aContour.Vertices.Count; k++)
+                for (var k = 0; k < aPositions.Count; k++)
                 {
-                    var transformedVector = Vector3.Transform(aContour.Vertices[k].Vertex, transform);
-                    var vb = bContour.Vertices[k].Vertex;
+                    var transformedVector = Vector3.Transform(aPositions[k], transform);
+                    var vb = bPositions[k];
                     if (!transformedVector.EqualsWithinTolerance(vb, 0.001f))
                     {
                         return false;
@@ -612,13 +591,13 @@ public static class RvmFacetGroupMatcher
 
             for (var j = 0; j < aPolygon.Contours.Count; j++)
             {
-                var aContour = aPolygon.Contours[j];
-                var bContour = bPolygon.Contours[j];
+                var aPositions = aPolygon.Contours[j].Positions;
+                var bPositions = bPolygon.Contours[j].Positions;
 
-                for (var k = 0; k < aContour.Vertices.Count; k++)
+                for (var k = 0; k < aPositions.Count; k++)
                 {
-                    var candidateVertexA = aContour.Vertices[k].Vertex;
-                    var candidateVertexB = bContour.Vertices[k].Vertex;
+                    var candidateVertexA = aPositions[k];
+                    var candidateVertexB = bPositions[k];
 
                     const float factor = 0.001f; // 0.1%
                     var isDuplicateVertex =

@@ -6,10 +6,12 @@ using System.Diagnostics;
 using System.Diagnostics.Contracts;
 using System.IO;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Threading.Tasks;
 using Configuration;
 using Devtools;
+using HierarchyComposer.Model;
 using IdProviders;
 using ModelFormatProvider;
 using Operations;
@@ -19,6 +21,8 @@ using Utils;
 
 public static class CadRevealComposerRunner
 {
+    // This runs once. Tier-0 code can keep the parsed nodes rooted until the whole export finishes.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static void Process(
         DirectoryInfo inputFolderPath,
         DirectoryInfo outputDirectory,
@@ -49,7 +53,7 @@ public static class CadRevealComposerRunner
             );
         }
 
-        var nodesToExport = new List<CadRevealNode>();
+        var nodesToExport = new List<HierarchyNode>();
         var geometriesToProcess = new List<APrimitive>();
         var treeIndexGenerator = new TreeIndexGenerator();
         var instanceIdGenerator = new InstanceIdGenerator();
@@ -83,14 +87,13 @@ public static class CadRevealComposerRunner
                 continue;
             }
 
-            // collect all nodes for later sector division of the entire scene
-            nodesToExport.AddRange(cadRevealNodes);
-
             if (!composerParameters.NoPrioritizedSectors)
             {
                 PrioritySplittingUtils.SetPriorityForPrioritySplittingWithMutation(cadRevealNodes);
             }
 
+            // Capture HasMesh and hierarchy metadata without retaining the source geometry during tessellation.
+            nodesToExport.AddRange(HierarchyComposerConverter.ConvertToHierarchyNodes(cadRevealNodes));
             var inputGeometries = cadRevealNodes.AsParallel().AsOrdered().SelectMany(x => x.Geometries).ToArray();
 
             var geometriesIncludingMeshes = modelFormatProvider.ProcessGeometries(

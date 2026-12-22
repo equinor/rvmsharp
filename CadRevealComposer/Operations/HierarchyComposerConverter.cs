@@ -2,7 +2,6 @@ namespace CadRevealComposer.Operations;
 
 using System;
 using System.Collections.Generic;
-using System.Collections.Immutable;
 using System.Linq;
 using HierarchyComposer.Model;
 using Utils;
@@ -22,7 +21,7 @@ public static class HierarchyComposerConverter
 
     public static IReadOnlyList<HierarchyNode> ConvertToHierarchyNodes(IReadOnlyList<CadRevealNode> nodes)
     {
-        return nodes.Select(ConvertRevealNodeToHierarchyNode).WhereNotNull().ToImmutableList();
+        return nodes.Select(ConvertRevealNodeToHierarchyNode).WhereNotNull().ToArray();
     }
 
     /// <summary>

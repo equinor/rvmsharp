@@ -105,7 +105,7 @@ public class FacetGroupHelpers
                 objExporter.StartGroup(i.ToString());
                 objExporter.WriteMesh(m!);
 
-                File.WriteAllText($"{directory}/{i}.json", JsonSerializer.Serialize(t));
+                File.WriteAllText($"{directory}/{i}.json", JsonSerializer.Serialize(t, TestSampleLoader.JsonOptions));
                 i++;
             }
 

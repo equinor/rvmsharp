@@ -61,28 +61,23 @@ public class DatabaseComposer
         };
         var connectionString = connectionStringBuilder.ToString();
 
-        var jsonNodesWithoutPdms = inputNodes.Where(n => !n.PDMSData.Any()).ToArray();
-        foreach (var jsonNode in jsonNodesWithoutPdms)
+        foreach (var jsonNode in inputNodes.Where(n => n.PDMSData.Count == 0))
         {
             // Adding information node to reduce query complexity on the hierarchy service, so that every node has at least one PDMS value
             jsonNode.PDMSData["Info:"] = "No E3D data available for selected part.";
         }
 
-        var jsonPdmsKeyValuePairs = MopTimer.RunAndMeasure("Collecting PDMS data", _logger, () =>
-            inputNodes.SelectMany(n => n.PDMSData).ToArray()
-        );
-        var jsonAabbs = inputNodes.Where(jn => jn.AABB != null).Select(jn => jn.AABB!);
-
         _logger.LogInformation("Creating database model entries");
         int pdmsEntryIdCounter = 0;
 
-        var pdmsEntries = jsonPdmsKeyValuePairs
+        var pdmsEntries = inputNodes
+            .SelectMany(n => n.PDMSData)
             .Select(x => new PdmsKeyValuePairCaseInsensitiveValue(x.Key, x.Value))
             .Distinct()
             .OrderBy(x => x.Key)
             .ThenBy(x => x.Value)
             .ToDictionary(
-                keySelector: g => new PdmsKeyValuePairCaseInsensitiveValue(g.Key, g.Value),
+                keySelector: g => g,
                 elementSelector: g => new PdmsEntry
                 {
                     Id = ++pdmsEntryIdCounter,
@@ -91,44 +86,41 @@ public class DatabaseComposer
                 }
             );
 
-        var aabbIdCounter = 0;
-
-        var aabbs = jsonAabbs
-            .GroupBy(b => b.GetGroupKey())
-            .ToDictionary(keySelector: g => g.Key, elementSelector: g => g.First() with { Id = ++aabbIdCounter });
-
-        var nodes = inputNodes
-            .Select(inputNode => new Node
+        var aabbs = new List<AabbItem>();
+        IEnumerable<Node> GetNodesAndCollectBounds()
+        {
+            var aabbIds = new Dictionary<string, int>();
+            foreach (var inputNode in inputNodes)
             {
-                Id = inputNode.NodeId,
-                EndId = inputNode.EndId,
-                RefNoPrefix = inputNode.RefNoPrefix,
-                RefNoDb = inputNode.RefNoDb,
-                RefNoSequence = inputNode.RefNoSequence,
-                Name = inputNode.Name,
-                HasMesh = inputNode.HasMesh,
-                ParentId = inputNode.ParentId,
-                TopNodeId = inputNode.TopNodeId,
-                AABBId = inputNode.AABB == null ? null : aabbs[inputNode.AABB.GetGroupKey()].Id,
-                DiagnosticInfo = inputNode.OptionalDiagnosticInfo,
-            })
-            .ToDictionary(n => n.Id, n => n);
+                int? aabbId = null;
+                if (inputNode.AABB is { } aabb)
+                {
+                    var key = aabb.GetGroupKey();
+                    if (!aabbIds.TryGetValue(key, out var id))
+                    {
+                        id = aabbs.Count + 1;
+                        aabbIds.Add(key, id);
+                        aabbs.Add(aabb with { Id = id });
+                    }
+                    aabbId = id;
+                }
 
-        var nodePdmsEntries = inputNodes
-            .SelectMany(node =>
-                node.PDMSData.Select(
-                    (
-                        pdmsKvp => new NodePdmsEntryMapItem()
-                        {
-                            NodeId = node.NodeId,
-                            PdmsEntryId = pdmsEntries[
-                                new PdmsKeyValuePairCaseInsensitiveValue(pdmsKvp.Key, pdmsKvp.Value)
-                            ].Id,
-                        }
-                    )
-                )
-            )
-            .ToArray();
+                yield return new Node
+                {
+                    Id = inputNode.NodeId,
+                    EndId = inputNode.EndId,
+                    RefNoPrefix = inputNode.RefNoPrefix,
+                    RefNoDb = inputNode.RefNoDb,
+                    RefNoSequence = inputNode.RefNoSequence,
+                    Name = inputNode.Name,
+                    HasMesh = inputNode.HasMesh,
+                    ParentId = inputNode.ParentId,
+                    TopNodeId = inputNode.TopNodeId,
+                    AABBId = aabbId,
+                    DiagnosticInfo = inputNode.OptionalDiagnosticInfo,
+                };
+            }
+        }
 
         var sqliteComposeTimer = MopTimer.Create("Populating database and building index", _logger);
 
@@ -157,11 +149,9 @@ public class DatabaseComposer
             NodeTable.CreateTable(tableCmd);
             using var transaction = connection.BeginTransaction();
             using var batchCmd = connection.CreateCommand();
-            NodeTable.RawInsertBatch(batchCmd, nodes.Values);
+            NodeTable.RawInsertBatch(batchCmd, GetNodesAndCollectBounds());
             transaction.Commit();
 
-            // We want to free up memory as soon as possible. Not profiled.
-            nodes.Clear();
             GC.Collect();
         });
 
@@ -176,18 +166,22 @@ public class DatabaseComposer
             PDMSEntryTable.RawInsertBatch(cmd, pdmsEntries.Values.ToArray());
 
             transaction.Commit();
-
-            // We want to free up memory as soon as possible. Not profiled.
-            pdmsEntries.Clear();
         });
         MopTimer.RunAndMeasure("Insert NodePDMSEntries", _logger, () =>
         {
             using var tableCmd = connection.CreateCommand();
             NodePdmsEntryTable.CreateTable(tableCmd);
 
+            var nodePdmsEntries = inputNodes.SelectMany(node =>
+                node.PDMSData.Select(kvp => new NodePdmsEntryMapItem
+                {
+                    NodeId = node.NodeId,
+                    PdmsEntryId = pdmsEntries[new PdmsKeyValuePairCaseInsensitiveValue(kvp.Key, kvp.Value)].Id,
+                })
+            );
             NodePdmsEntryTable.RawInsertBatch(connection, nodePdmsEntries);
         });
-        nodePdmsEntries = null;
+        pdmsEntries.Clear();
         GC.Collect();
 
         MopTimer.RunAndMeasure("Insert AABBs", _logger, () =>
@@ -197,7 +191,7 @@ public class DatabaseComposer
 
             AabbTable.CreateTable(cmd);
 
-            AabbTable.RawInsertBatch(cmd, aabbs.Values);
+            AabbTable.RawInsertBatch(cmd, aabbs);
 
             transaction.Commit();
         });

@@ -9,6 +9,7 @@ using System.Linq;
 using Commons.Utils;
 using Configuration;
 using HierarchyComposer.Functions;
+using HierarchyComposer.Model;
 using Microsoft.Extensions.Logging;
 using Operations;
 using Operations.SectorSplitting;
@@ -46,8 +47,11 @@ public static class SceneCreator
 
     public static void ExportHierarchyDatabase(string databasePath, IReadOnlyList<CadRevealNode> allNodes)
     {
-        var nodes = HierarchyComposerConverter.ConvertToHierarchyNodes(allNodes);
+        ExportHierarchyDatabase(databasePath, HierarchyComposerConverter.ConvertToHierarchyNodes(allNodes));
+    }
 
+    internal static void ExportHierarchyDatabase(string databasePath, IReadOnlyList<HierarchyNode> nodes)
+    {
         ILogger<DatabaseComposer> databaseLogger = LoggerFactory
             .Create(builder => builder.AddConsole())
             .CreateLogger<DatabaseComposer>();

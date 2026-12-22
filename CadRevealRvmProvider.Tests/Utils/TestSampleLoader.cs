@@ -7,6 +7,13 @@ using RvmSharp.Primitives;
 
 public static class TestSampleLoader
 {
+    internal static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        IncludeFields = true,
+        RespectRequiredConstructorParameters = true,
+        Converters = { new SampleContoursConverter() },
+    };
+
     private static readonly string TestSamplesDirectory = Path.GetFullPath(
         Path.Join(TestContext.CurrentContext.TestDirectory, "TestSamples")
     );
@@ -25,36 +32,32 @@ public static class TestSampleLoader
     /// <returns>Deserialized object</returns>
     public static T LoadTestJson<T>(string filename)
     {
-        var options = new JsonSerializerOptions();
-        options.IncludeFields = true;
-        options.Converters.Add(new ArraySegmentConverter<RvmFacetGroup.RvmContour>());
-        options.Converters.Add(new ArraySegmentConverter<(Vector3 Vertex, Vector3 Normal)>());
-        return JsonSerializer.Deserialize<T>(File.ReadAllText(Path.Combine(TestSamplesDirectory, filename)), options)!;
+        return JsonSerializer.Deserialize<T>(
+            File.ReadAllText(Path.Combine(TestSamplesDirectory, filename)),
+            JsonOptions
+        )!;
     }
 
-    // System.Text.Json can serialize ArraySegment<T>, but cannot instantiate and populate it when reading.
-    // Keep the existing nested-array sample format by wrapping deserialized arrays in segment views.
-    // This test-only path does not pack shared buffers like the RVM parser does, and keeps JSON dependencies
-    // out of the core geometry library.
-    private sealed class ArraySegmentConverter<T> : JsonConverter<ArraySegment<T>>
+    // System.Text.Json cannot populate the read-only contour views directly.
+    private sealed record SampleContour(Vector3[] Positions, Vector3[] Normals);
+
+    private sealed class SampleContoursConverter : JsonConverter<ArraySegment<RvmFacetGroup.RvmContour>>
     {
-        public override ArraySegment<T> Read(
+        public override ArraySegment<RvmFacetGroup.RvmContour> Read(
             ref Utf8JsonReader reader,
             Type typeToConvert,
             JsonSerializerOptions options
         )
         {
-            return JsonSerializer.Deserialize<T[]>(ref reader, options)
+            var contours = JsonSerializer.Deserialize<SampleContour[]>(ref reader, options)
                 ?? throw new JsonException("Expected an array.");
+            return contours.Select(c => new RvmFacetGroup.RvmContour(c.Positions, c.Normals)).ToArray();
         }
 
-        public override void Write(Utf8JsonWriter writer, ArraySegment<T> value, JsonSerializerOptions options)
-        {
-            // Write only the view: the backing array may also contain vertices or contours of other polygons.
-            writer.WriteStartArray();
-            foreach (var item in value)
-                JsonSerializer.Serialize(writer, item, options);
-            writer.WriteEndArray();
-        }
+        public override void Write(
+            Utf8JsonWriter writer,
+            ArraySegment<RvmFacetGroup.RvmContour> value,
+            JsonSerializerOptions options
+        ) => JsonSerializer.Serialize<IEnumerable<RvmFacetGroup.RvmContour>>(writer, value, options);
     }
 }

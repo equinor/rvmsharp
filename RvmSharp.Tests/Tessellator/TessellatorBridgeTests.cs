@@ -22,22 +22,20 @@ public class TessellatorBridgeTests
         public void TessellateFacetGroup_WithHole_UsesOnlyTheSegmentVertices()
         {
             var origin = new Vector3(10000, 20000, 3);
-            var vertices = new (Vector3 Vertex, Vector3 Normal)[]
-            {
-                (new Vector3(float.NaN), Vector3.Zero),
-                (origin, Vector3.UnitZ),
-                (origin + new Vector3(4, 0, 0), Vector3.UnitZ),
-                (origin + new Vector3(4, 4, 0), Vector3.UnitZ),
-                (origin + new Vector3(0, 4, 0), Vector3.UnitZ),
-                (origin + new Vector3(1, 1, 0), Vector3.UnitZ),
-                (origin + new Vector3(1, 3, 0), Vector3.UnitZ),
-                (origin + new Vector3(3, 3, 0), Vector3.UnitZ),
-                (origin + new Vector3(3, 1, 0), Vector3.UnitZ),
-                (new Vector3(float.NaN), Vector3.Zero),
-            };
             var contours = new RvmFacetGroup.RvmContour[4];
-            contours[1] = new RvmFacetGroup.RvmContour(new ArraySegment<(Vector3, Vector3)>(vertices, 1, 4));
-            contours[2] = new RvmFacetGroup.RvmContour(new ArraySegment<(Vector3, Vector3)>(vertices, 5, 4));
+            contours[1] = new RvmFacetGroup.RvmContour(
+                [origin, origin + new Vector3(4, 0, 0), origin + new Vector3(4, 4, 0), origin + new Vector3(0, 4, 0)],
+                [Vector3.UnitZ]
+            );
+            contours[2] = new RvmFacetGroup.RvmContour(
+                [
+                    origin + new Vector3(1, 1, 0),
+                    origin + new Vector3(1, 3, 0),
+                    origin + new Vector3(3, 3, 0),
+                    origin + new Vector3(3, 1, 0),
+                ],
+                [Vector3.UnitZ]
+            );
             var facetGroup = new RvmFacetGroup(
                 1,
                 Matrix4x4.Identity,
@@ -59,7 +57,7 @@ public class TessellatorBridgeTests
             }
             Assert.That(area, Is.EqualTo(12).Within(0.00001f));
             Assert.That(mesh.Normals, Is.All.EqualTo(Vector3.UnitZ));
-            Assert.That(vertices[1].Vertex, Is.EqualTo(origin));
+            Assert.That(contours[1].Positions[0], Is.EqualTo(origin));
             Assert.That(facetGroup.CalculateBoundingBoxFromVertexPositions(), Is.EqualTo(facetGroup.BoundingBoxLocal));
         }
     }

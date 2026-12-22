@@ -64,6 +64,13 @@ public static class RvmWorkload
         IReadOnlyCollection<(string rvmFilename, string? txtFilename)> workload,
         IProgress<(string fileName, int progress, int total)>? progressReport = null,
         IStringInternPool? stringInternPool = null
+    ) => ReadRvmFiles(workload, progressReport, stringInternPool, useFirstNormalPerContour: false);
+
+    internal static RvmStore ReadRvmFiles(
+        IReadOnlyCollection<(string rvmFilename, string? txtFilename)> workload,
+        IProgress<(string fileName, int progress, int total)>? progressReport,
+        IStringInternPool? stringInternPool,
+        bool useFirstNormalPerContour
     )
     {
         var progress = 0;
@@ -81,7 +88,7 @@ public static class RvmWorkload
             {
                 (string rvmFilename, string? txtFilename) = filePair;
                 using var stream = File.OpenRead(rvmFilename);
-                var rvmFile = RvmParser.ReadRvm(stream);
+                var rvmFile = RvmParser.ReadRvm(stream, useFirstNormalPerContour);
                 if (!string.IsNullOrEmpty(txtFilename))
                 {
                     rvmFile.AttachAttributes(txtFilename!, redundantPdmsAttributesToExclude, stringInternPool);

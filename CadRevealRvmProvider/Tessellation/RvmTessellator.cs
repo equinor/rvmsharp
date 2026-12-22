@@ -2,6 +2,7 @@
 
 using System.Diagnostics;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using CadRevealComposer.IdProviders;
 using CadRevealComposer.Primitives;
 using CadRevealComposer.Tessellation;
@@ -19,6 +20,8 @@ public class RvmTessellator
         return new Mesh(rvmMesh.Vertices, rvmMesh.Triangles, rvmMesh.Error);
     }
 
+    // Tier-0 code can retain the entire matching result while the work queue drains.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static APrimitive[] TessellateAndOutputInstanceMeshes(
         RvmFacetGroupMatcher.Result[] facetGroupInstancingResult,
         RvmPyramidInstancer.Result[] pyramidInstancingResult,
@@ -51,11 +54,11 @@ public class RvmTessellator
             return new TriangleMesh(mesh, p.TreeIndex, p.Color, boundingBox);
         }
 
-        var facetGroupsNotInstanced = facetGroupInstancingResult
-            .OfType<RvmFacetGroupMatcher.NotInstancedResult>()
-            .Select(result => ((RvmFacetGroupWithProtoMesh)result.FacetGroup).ProtoMesh)
-            .Cast<ProtoMesh>()
-            .ToArray();
+        var facetGroupsNotInstanced = new Queue<ProtoMesh>(
+            facetGroupInstancingResult
+                .OfType<RvmFacetGroupMatcher.NotInstancedResult>()
+                .Select(result => ((RvmFacetGroupWithProtoMesh)result.FacetGroup).ProtoMesh)
+        );
 
         var pyramidsNotInstanced = pyramidInstancingResult
             .OfType<RvmPyramidInstancer.NotInstancedResult>()
@@ -132,7 +135,14 @@ public class RvmTessellator
 
         var meshSimplificationLogObject = new SimplificationLogObject();
         var meshTessellationLogObject = new TessellationLogObject("Failed mesh tessellations");
-        var triangleMeshes = facetGroupsNotInstanced
+        // PLINQ partitions this single iterator. Dequeuing releases each source once its worker finishes.
+        static IEnumerable<ProtoMesh> Drain(Queue<ProtoMesh> pending)
+        {
+            while (pending.TryDequeue(out var mesh))
+                yield return mesh;
+        }
+
+        var triangleMeshes = Drain(facetGroupsNotInstanced)
             .Concat(pyramidsNotInstanced)
             .AsParallel()
             .Select(x =>
