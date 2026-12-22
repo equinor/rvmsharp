@@ -1,6 +1,7 @@
 ﻿namespace CadRevealRvmProvider;
 
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Text.RegularExpressions;
 using BatchUtils;
 using Ben.Collections.Specialized;
@@ -42,7 +43,12 @@ public class RvmProvider : IModelFormatProvider
         });
 
         var stringInternPool = new BenStringInternPool(new SharedInternPool());
-        var rvmStore = RvmWorkload.ReadRvmFiles(workload, progressReport, stringInternPool);
+        var rvmStore = RvmWorkload.ReadRvmFiles(
+            workload,
+            progressReport,
+            stringInternPool,
+            useFirstNormalPerContour: true
+        );
 
         teamCityReadRvmFilesLogBlock.CloseBlock();
 
@@ -100,6 +106,8 @@ public class RvmProvider : IModelFormatProvider
         return (nodes, null);
     }
 
+    // Shorten the lifetime of the input and matching arrays before entering tessellation.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public APrimitive[] ProcessGeometries(
         APrimitive[] geometries,
         ComposerParameters composerParameters,
@@ -171,6 +179,7 @@ public class RvmProvider : IModelFormatProvider
         }
 
         Console.WriteLine("Start tessellate");
+        var nonMeshGeometries = geometries.Where(g => g is not ProtoMesh).ToArray();
         var meshes = RvmTessellator.TessellateAndOutputInstanceMeshes(
             facetGroupInstancingResult,
             pyramidInstancingResult,
@@ -178,7 +187,7 @@ public class RvmProvider : IModelFormatProvider
             composerParameters.SimplificationThreshold
         );
 
-        var geometriesIncludingMeshes = geometries.Where(g => g is not ProtoMesh).Concat(meshes).ToArray();
+        var geometriesIncludingMeshes = nonMeshGeometries.Concat(meshes).ToArray();
 
         Console.WriteLine($"Tessellated all meshes in {stopwatch.Elapsed}");
 

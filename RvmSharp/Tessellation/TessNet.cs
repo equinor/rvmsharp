@@ -23,7 +23,7 @@ public static class TessNet
 
         foreach (var contour in contours)
         {
-            if (contour.Vertices.Count < 3)
+            if (contour.VertexCount < 3)
             {
                 // Skip degenerate contour with less than 3 vertices
                 continue;
@@ -31,15 +31,17 @@ public static class TessNet
 
             // Recenter for float precision while building LibTess's input, avoiding translated contour copies.
             // The caller must add origin back to the output positions; shared input vertices remain unchanged.
-            var cv = new ContourVertex[contour.Vertices.Count];
+            var positions = contour.Positions;
+            var normals = contour.Normals;
+            var cv = new ContourVertex[positions.Count];
             for (var vertexIndex = 0; vertexIndex < cv.Length; vertexIndex++)
             {
-                var (vertex, vertexNormal) = contour.Vertices[vertexIndex];
-                var position = vertex - origin;
+                var position = positions[vertexIndex] - origin;
+                var vertexNormal = normals[normals.Count == 1 ? 0 : vertexIndex];
                 cv[vertexIndex] = new ContourVertex(new Vec3(position.X, position.Y, position.Z), vertexNormal);
             }
             tess.AddContour(cv);
-            var n = contour.Vertices[0].Normal;
+            var n = normals[0];
             normal = new Vec3(n.X, n.Y, n.Z);
             shouldTessellate = true;
         }

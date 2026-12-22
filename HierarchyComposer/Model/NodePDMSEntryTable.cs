@@ -32,8 +32,14 @@ public static class NodePdmsEntryTable
     {
         const int chunkSize = 1_000_000;
 
-        foreach (var chunk in nodePdmsEntries.OrderBy(x => x.NodeId).ThenBy(x => x.PdmsEntryId).Chunk(chunkSize))
+        // Sort within each batch so ordering for the primary key never buffers the entire model.
+        foreach (var chunk in nodePdmsEntries.Chunk(chunkSize))
         {
+            Array.Sort(chunk, static (a, b) =>
+            {
+                var byNode = a.NodeId.CompareTo(b.NodeId);
+                return byNode != 0 ? byNode : a.PdmsEntryId.CompareTo(b.PdmsEntryId);
+            });
             var stopwatch = Stopwatch.StartNew();
             InsertChunk(connection, chunk);
             stopwatch.Stop();

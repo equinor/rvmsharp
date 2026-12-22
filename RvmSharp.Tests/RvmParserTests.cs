@@ -7,6 +7,7 @@ using System.Linq;
 using System.Numerics;
 using NUnit.Framework;
 using RvmSharp.Primitives;
+using RvmSharp.Tessellation;
 
 [TestFixture]
 public class RvmParserTests
@@ -32,10 +33,9 @@ public class RvmParserTests
         rvm.AttachAttributes(TestFileHelpers.BasicTxtAttTestFile);
     }
 
-    [Test]
-    public void FacetGroupsShareBuffersAndPreserveStablePolygonOrdering()
+    private static MemoryStream CreateFacetGroupStream(bool varyingNormals = false)
     {
-        using var stream = new MemoryStream();
+        var stream = new MemoryStream();
 
         void WriteUint(uint value)
         {
@@ -100,7 +100,7 @@ public class RvmParserTests
                     WriteFloat(0);
                     WriteFloat(0);
                     WriteFloat(0);
-                    WriteFloat(1);
+                    WriteFloat(varyingNormals && vertexIndex != 0 ? -1 : 1);
                 }
             }
         }
@@ -109,34 +109,57 @@ public class RvmParserTests
         WriteUint(1);
         WriteChunk("END:");
         stream.Position = 0;
+        return stream;
+    }
 
+    [Test]
+    public void ReadRvm_WhenKeepingOnlyContourNormals_PreservesPositionsAndTriangleWinding()
+    {
+        using var stream = CreateFacetGroupStream(varyingNormals: true);
+        var full = (RvmFacetGroup)RvmParser.ReadRvm(stream).Model.Children.Single().Children.Single();
+        stream.Position = 0;
+        var compact = (RvmFacetGroup)
+            RvmParser.ReadRvm(stream, useFirstNormalPerContour: true).Model.Children.Single().Children.Single();
+
+        Assert.That(full.Polygons[2].Contours[0].Normals[1], Is.EqualTo(-Vector3.UnitZ));
+        Assert.That(compact.Polygons[2].Contours[0].Normals, Is.EqualTo(new[] { Vector3.UnitZ }));
+        Assert.That(compact.Polygons[1].Contours[0].Normals, Is.Empty);
+        Assert.That(
+            compact.CalculateBoundingBoxFromVertexPositions(),
+            Is.EqualTo(full.CalculateBoundingBoxFromVertexPositions())
+        );
+        var original = TessellatorBridge.Tessellate(full, 0)!;
+        var reduced = TessellatorBridge.Tessellate(compact, 0)!;
+        Assert.That(reduced.Vertices, Is.EqualTo(original.Vertices));
+        Assert.That(reduced.Triangles, Is.Not.Empty.And.EqualTo(original.Triangles));
+    }
+
+    [Test]
+    public void FacetGroupsShareBuffersAndPreserveStablePolygonOrdering()
+    {
+        using var stream = CreateFacetGroupStream();
         var model = RvmParser.ReadRvm(stream).Model;
         var facetGroup = (RvmFacetGroup)model.Children.Single().Children.Single();
         var polygons = facetGroup.Polygons;
         var contours = polygons.SelectMany(polygon => polygon.Contours).ToArray();
 
         Assert.That(polygons.Select(polygon => polygon.Contours.Count), Is.EqualTo(new[] { 0, 1, 1, 1, 1, 2 }));
-        Assert.That(contours.Select(contour => contour.Vertices.Count), Is.EqualTo(new[] { 0, 3, 3, 4, 3, 0 }));
+        Assert.That(contours.Select(contour => contour.Positions.Count), Is.EqualTo(new[] { 0, 3, 3, 4, 3, 0 }));
         Assert.That(
-            contours.Where(contour => contour.Vertices.Count > 0).Select(contour => contour.Vertices[0].Vertex.X),
+            contours.Where(contour => contour.VertexCount > 0).Select(contour => contour.Positions[0].X),
             Is.EqualTo(new float[] { 20, 40, 10, 0 })
         );
         foreach (var polygon in polygons)
             Assert.That(polygon.Contours.Array, Is.SameAs(polygons[0].Contours.Array));
         foreach (var contour in contours)
-            Assert.That(contour.Vertices.Array, Is.SameAs(contours[0].Vertices.Array));
-        Assert.That(contours[0].Vertices.Array, Has.Length.EqualTo(13));
-        Assert.That(
-            contours.SelectMany(contour => contour.Vertices).Select(vertex => vertex.Normal),
-            Is.All.EqualTo(Vector3.UnitZ)
-        );
-        foreach (var contour in contours.Where(contour => contour.Vertices.Count > 0))
+            Assert.That(contour.Positions.Array, Is.SameAs(contours[0].Positions.Array));
+        Assert.That(contours.SelectMany(contour => contour.Normals), Is.All.EqualTo(Vector3.UnitZ));
+        foreach (var contour in contours.Where(contour => contour.VertexCount > 0))
         {
-            var vertices = contour.Vertices;
-            Assert.That(
-                Vector3.Cross(vertices[1].Vertex - vertices[0].Vertex, vertices[2].Vertex - vertices[0].Vertex).Z,
-                Is.GreaterThan(0)
-            );
+            var vertices = contour.Positions;
+            Assert.That(contour.Normals.Count, Is.EqualTo(vertices.Count));
+            Assert.That(contour.Normals.Array, Is.SameAs(vertices.Array));
+            Assert.That(Vector3.Cross(vertices[1] - vertices[0], vertices[2] - vertices[0]).Z, Is.GreaterThan(0));
         }
         Assert.That(
             facetGroup.CalculateBoundingBoxFromVertexPositions(),

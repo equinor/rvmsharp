@@ -737,17 +737,17 @@ public static class TessellatorBridge
             var (bMin, bMax) = (new Vector3(float.MaxValue), new Vector3(float.MinValue));
             foreach (var cont in poly.Contours)
             {
-                foreach (var vn in cont.Vertices)
+                foreach (var vertex in cont.Positions)
                 {
                     (bMin.X, bMin.Y, bMin.Z) = (
-                        Math.Min(bMin.X, vn.Vertex.X),
-                        Math.Min(bMin.Y, vn.Vertex.Y),
-                        Math.Min(bMin.Z, vn.Vertex.Z)
+                        Math.Min(bMin.X, vertex.X),
+                        Math.Min(bMin.Y, vertex.Y),
+                        Math.Min(bMin.Z, vertex.Z)
                     );
                     (bMax.X, bMax.Y, bMax.Z) = (
-                        Math.Max(bMax.X, vn.Vertex.X),
-                        Math.Max(bMax.Y, vn.Vertex.Y),
-                        Math.Max(bMax.Z, vn.Vertex.Z)
+                        Math.Max(bMax.X, vertex.X),
+                        Math.Max(bMax.Y, vertex.Y),
+                        Math.Max(bMax.Z, vertex.Z)
                     );
                 }
             }

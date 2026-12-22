@@ -14,8 +14,11 @@ public class RvmFacetGroupMatcherTests
     public void TransformVertexDataNormalizesNormalsAndPreservesZeroNormals()
     {
         var sourceNormal = new Vector3(1, 1, 0);
-        var vertices = new[] { (Vector3.One, sourceNormal), (Vector3.Zero, Vector3.Zero) };
-        var contours = new[] { new RvmFacetGroup.RvmContour(vertices) };
+        RvmFacetGroup.RvmContour[] contours =
+        [
+            new([Vector3.One, Vector3.Zero], [sourceNormal, Vector3.Zero]),
+            new([Vector3.UnitX, Vector3.UnitY], [sourceNormal]),
+        ];
         var group = new RvmFacetGroup(
             1,
             Matrix4x4.Identity,
@@ -24,14 +27,18 @@ public class RvmFacetGroupMatcherTests
         );
 
         var transformed = group.TransformVertexData(Matrix4x4.CreateScale(2, 3, 4));
-        var result = transformed.Polygons[0].Contours[0].Vertices;
+        var result = transformed.Polygons[0].Contours[0];
 
         var expectedNormal = Vector3.Normalize(new Vector3(1f / 2, 1f / 3, 0));
-        Assert.That(Vector3.Distance(result[0].Normal, expectedNormal), Is.LessThan(0.00001f));
-        Assert.That(result[0].Normal.Length(), Is.EqualTo(1).Within(0.00001f));
-        Assert.That(result[0].Vertex, Is.EqualTo(new Vector3(2, 3, 4)));
-        Assert.That(result[1].Normal, Is.EqualTo(Vector3.Zero));
-        Assert.That(group.Polygons[0].Contours[0].Vertices[0].Normal, Is.EqualTo(sourceNormal));
+        Assert.That(Vector3.Distance(result.Normals[0], expectedNormal), Is.LessThan(0.00001f));
+        Assert.That(result.Normals[0].Length(), Is.EqualTo(1).Within(0.00001f));
+        Assert.That(result.Positions[0], Is.EqualTo(new Vector3(2, 3, 4)));
+        Assert.That(result.Normals[1], Is.EqualTo(Vector3.Zero));
+        var shared = transformed.Polygons[0].Contours[1];
+        Assert.That(shared.Normals, Has.Count.EqualTo(1));
+        Assert.That(shared.Normals[0], Is.EqualTo(result.Normals[0]));
+        Assert.That(shared.Positions[1], Is.EqualTo(new Vector3(0, 3, 0)));
+        Assert.That(contours[0].Normals[0], Is.EqualTo(sourceNormal));
     }
 
     [Test]

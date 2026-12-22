@@ -129,7 +129,7 @@ public static class RvmParser
         return (version, project, name);
     }
 
-    private static RvmPrimitive ReadPrimitive(Stream stream, bool hasOpacity = false)
+    private static RvmPrimitive ReadPrimitive(Stream stream, bool useFirstNormalPerContour, bool hasOpacity = false)
     {
         var version = ReadUint(stream);
         var kind = (RvmPrimitiveKind)ReadUint(stream);
@@ -265,7 +265,12 @@ public static class RvmParser
                 primitive = new RvmLine(version, matrix, bBoxLocal, a, b);
                 break;
             case RvmPrimitiveKind.FacetGroup:
-                primitive = new RvmFacetGroup(version, matrix, bBoxLocal, ReadFacetGroupPolygons(stream));
+                primitive = new RvmFacetGroup(
+                    version,
+                    matrix,
+                    bBoxLocal,
+                    ReadFacetGroupPolygons(stream, useFirstNormalPerContour)
+                );
                 break;
             default:
                 throw new ArgumentOutOfRangeException(nameof(kind), kind, "Unexpected Kind");
@@ -275,7 +280,7 @@ public static class RvmParser
         // transform bb to world?
     }
 
-    private static RvmFacetGroup.RvmPolygon[] ReadFacetGroupPolygons(Stream stream)
+    private static RvmFacetGroup.RvmPolygon[] ReadFacetGroupPolygons(Stream stream, bool useFirstNormalPerContour)
     {
         // Reads the polygons, contours, and vertices for a facet group from the stream into an optimized
         // structure suitable for efficient access and shared buffers.
@@ -283,9 +288,9 @@ public static class RvmParser
         var polygonCount = ReadUint(stream);
         var polygonRanges = new (int FirstContour, int ContourCount)[polygonCount];
 
-        // Counts are interleaved with vertex data, so we need a list instead of preallocating arrays.
+        // Contour sizes are interleaved with the data, so the total size isn't known upfront.
         var contourRanges = new List<(int FirstVertex, int VertexCount)>();
-        var vertices = new List<(Vector3 Vertex, Vector3 Normal)>();
+        var data = new List<Vector3>();
         for (var polygonIndex = 0; polygonIndex < polygonCount; polygonIndex++)
         {
             var contourCount = checked((int)ReadUint(stream));
@@ -294,22 +299,33 @@ public static class RvmParser
             for (var contourIndex = 0; contourIndex < contourCount; contourIndex++)
             {
                 var vertexCount = checked((int)ReadUint(stream));
-                contourRanges.Add((vertices.Count, vertexCount));
+                if (data.Count == 0 && vertexCount > 0)
+                    data.Capacity = checked(vertexCount + (useFirstNormalPerContour ? 1 : vertexCount));
+
+                var firstPosition = data.Count;
+                contourRanges.Add((firstPosition, vertexCount));
+
+                // Reserve the positions so we can append normals directly as we read the interleaved pairs.
+                for (var i = 0; i < vertexCount; i++)
+                    data.Add(default);
+
                 for (var vertexIndex = 0; vertexIndex < vertexCount; vertexIndex++)
                 {
-                    var vertex = ReadVector3(stream);
+                    data[firstPosition + vertexIndex] = ReadVector3(stream);
                     var normal = ReadVector3(stream);
-                    vertices.Add((vertex, normal));
+                    if (!useFirstNormalPerContour || vertexIndex == 0)
+                        data.Add(normal);
                 }
             }
         }
 
-        var vertexBuffer = vertices.ToArray();
-        var contours = contourRanges
-            .Select(range => new RvmFacetGroup.RvmContour(
-                new ArraySegment<(Vector3 Vertex, Vector3 Normal)>(vertexBuffer, range.FirstVertex, range.VertexCount)
-            ))
-            .ToArray();
+        var contours = new RvmFacetGroup.RvmContour[contourRanges.Count];
+        var buffer = new RvmFacetGroup.ContourBuffer(data.ToArray(), useFirstNormalPerContour);
+        for (var i = 0; i < contours.Length; i++)
+        {
+            var (offset, count) = contourRanges[i];
+            contours[i] = new RvmFacetGroup.RvmContour(buffer, offset, count);
+        }
 
         // Sorting improves facet matching (~10% for Huldra) without changing the geometry.
         // OrderBy/ThenBy preserve file order for ties. Only polygon views move; contour order and holes stay intact.
@@ -318,11 +334,11 @@ public static class RvmParser
                 new ArraySegment<RvmFacetGroup.RvmContour>(contours, range.FirstContour, range.ContourCount)
             ))
             .OrderBy(polygon => polygon.Contours.Count)
-            .ThenBy(polygon => polygon.Contours.Sum(contour => contour.Vertices.Count))
+            .ThenBy(polygon => polygon.Contours.Sum(contour => contour.VertexCount))
             .ToArray();
     }
 
-    private static RvmNode ReadCntb(Stream stream)
+    private static RvmNode ReadCntb(Stream stream, bool useFirstNormalPerContour)
     {
         var version = ReadUint(stream);
         GuardKnownVersion(version);
@@ -370,10 +386,10 @@ public static class RvmParser
             switch (id)
             {
                 case "CNTB":
-                    group.AddChild(ReadCntb(stream));
+                    group.AddChild(ReadCntb(stream, useFirstNormalPerContour));
                     break;
                 case "PRIM":
-                    var primitive = ReadPrimitive(stream);
+                    var primitive = ReadPrimitive(stream, useFirstNormalPerContour);
                     if (Matrix4x4Helpers.MatrixContainsInfiniteValue(primitive.Matrix))
                     {
                         // This handles an issue on Oseberg where some models contained infite values. Not seen elsewhere.
@@ -395,11 +411,11 @@ public static class RvmParser
                 // -- add a field for storing the type of the chunk (primitive, obstacle, insulation)
                 // -- add a field for storing opacity if this should be supported by rendering
                 case "OBST":
-                    ReadPrimitive(stream, true);
+                    ReadPrimitive(stream, useFirstNormalPerContour, hasOpacity: true);
                     Console.WriteLine("Encountered OBST chunk, skipping.");
                     break;
                 case "INSU":
-                    ReadPrimitive(stream, true);
+                    ReadPrimitive(stream, useFirstNormalPerContour, hasOpacity: true);
                     Console.WriteLine("Encountered INSU chunk, skipping.");
                     break;
                 default:
@@ -445,7 +461,13 @@ public static class RvmParser
         return new RvmFile.RvmHeader(version, info, note, date, user, encoding);
     }
 
-    public static RvmFile ReadRvm(Stream stream)
+    public static RvmFile ReadRvm(Stream stream) => ReadRvm(stream, useFirstNormalPerContour: false);
+
+    /// <summary>
+    /// When useFirstNormalPerContour is true, retain only the normal needed for tessellation.
+    /// Do not use this for exports that require per-vertex shading normals.
+    /// </summary>
+    public static RvmFile ReadRvm(Stream stream, bool useFirstNormalPerContour)
     {
         uint len,
             dunno;
@@ -468,10 +490,10 @@ public static class RvmParser
             switch (chunk)
             {
                 case "CNTB":
-                    modelChildren.Add(ReadCntb(stream));
+                    modelChildren.Add(ReadCntb(stream, useFirstNormalPerContour));
                     break;
                 case "PRIM":
-                    modelPrimitives.Add(ReadPrimitive(stream));
+                    modelPrimitives.Add(ReadPrimitive(stream, useFirstNormalPerContour));
                     break;
                 case "COLR":
                     modelColors.Add(ReadColor(stream));

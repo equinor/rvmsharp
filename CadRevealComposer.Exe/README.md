@@ -38,6 +38,24 @@ To see all available parameters and their descriptions:
 dotnet run -c Release --project CadRevealComposer.Exe -- --help
 ```
 
+### Reducing peak memory
+
+The Reveal converter keeps one normal per facet contour for tessellation and releases source facets as it
+processes them. This does not change the default RvmSharp reader, which preserves per-vertex normals for
+consumers such as OBJ export.
+
+For large models, try setting `DOTNET_GCConserveMemory=7` for the converter process. This asks .NET to collect
+garbage more aggressively without changing mesh simplification or sector settings. A value of `9` can save
+more memory at the cost of longer conversions. Neither setting is a hard memory limit.
+
+```sh
+DOTNET_GCConserveMemory=7 dotnet run -c Release --project CadRevealComposer.Exe -- -i path/to/input -o path/to/output --ProjectId 1 --ModelId 1 --RevisionId 1 --SimplificationThreshold 0.01
+```
+
+To compare peak memory, build once and measure the Release executable directly, not the build or `dotnet run`.
+Keep the input files and conversion options identical. On macOS, use `/usr/bin/time -l` and compare **peak
+memory footprint**; resident memory alone can fall when the OS compresses pages.
+
 ## Dev Tools
 
 ### DevPrimitiveCache
