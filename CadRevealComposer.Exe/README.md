@@ -42,24 +42,18 @@ dotnet run -c Release --project CadRevealComposer.Exe -- --help
 
 ### DevPrimitiveCache
 
-To facilitate faster iteration times, a serialization and deserialization of primitives has been implemented.
-This helps avoid repetitive processing of stuff that is not needed for configuring splitting for instance.
+CadRevealComposer uses `protobuf-net` to save the processed geometry (`APrimitive[]`) just before sector splitting.
+This lets developers test changes to sector splitting and export without parsing the input files and processing
+the geometry on every run. The protobuf attributes on the [primitive types](../CadRevealComposer/Primitives/APrimitive.cs)
+describe this developer cache, not the Reveal output format.
 
-NOTE: Using the DevPrimitiveCache may introduce bugs in your code, and is not valid for production use!
-If you edit anything in the primitives such as names or add fields they MAY deserialize correctly, but give wrong data.
-Also any changes before the APrimitives has been made will not be ran, and there is no smart cache invalidation
-techniques implemented.
+Pass `--DevPrimitiveCacheFolder` with an absolute or relative path to enable caching. The first run processes the
+input normally and writes `<input-folder-name>.primitivecache` in that directory. Subsequent runs load the cached
+primitives and go straight to sector splitting and export, skipping model metadata and hierarchy database generation.
 
-How to:
-
-Add the `--DevPrimitiveCacheFolder` parameter. Either with a full path, or a relative path.
-
-When this is added the first next run will check if there is a cache for the input folder you supplied. For instance: "hda_rvm", and load that if it exists.
-If it does NOT exist, we will process the files as normal but save a cache when the primitives are read. Then the next time you start the primitives should use the cache.
-
-#### Troubleshooting PrimitiveCache
-
-**The cache file fails to load:** Delete the cache file and build a new one. Its probably outdated.
+**For development only.** The cache uses only the input folder name and is not automatically invalidated.
+Delete the cache file if it fails to load or if you change the input, primitive definitions, or any code or options
+that affect how primitives are built. A stale cache can load successfully but produce incorrect results.
 
 ## Processing pipeline
 
